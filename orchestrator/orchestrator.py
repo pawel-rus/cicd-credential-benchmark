@@ -38,7 +38,7 @@ PROJECT_ID = os.environ.get("GITLAB_PROJECT_ID", "1")
 GITLAB_API_TOKEN = os.environ.get("GITLAB_API_TOKEN", "")
 VAULT_TOKEN = os.environ.get("VAULT_TOKEN", "root")
 
-ALL_STRATEGIES = ["STATIC_BASELINE", "FEDERATED_OIDC", "VAULT_STATIC_KV", "VAULT_DYNAMIC_STS"]
+ALL_STRATEGIES = ["STATIC_BASELINE", "FEDERATED_OIDC", "VAULT_STATIC_KV", "VAULT_DYNAMIC_STS", "BROKER_ECA", "BROKER_ON_DEMAND"]
 
 # =====================================================================
 # GITLAB REST API CONTROLLER
@@ -192,7 +192,7 @@ class PrometheusCollector:
 # CACHE INVALIDATION CONTROLLER (Cold-Start Accuracy)
 # =====================================================================
 def invalidate_jwks_cache(strategy: str, vault_url: str = VAULT_URL, vault_token: str = VAULT_TOKEN):
-    if strategy == "FEDERATED_OIDC":
+    if strategy in ["FEDERATED_OIDC", "BROKER_ECA", "BROKER_ON_DEMAND", "BROKER"]:
         print("[Orchestrator] Invalidating MinIO JWKS cache via container restart...")
         try:
             subprocess.run(["docker", "restart", "minio"], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -252,6 +252,9 @@ def run_experiment(gitlab: GitLabController, prom: PrometheusCollector,
         "VAULT_DYNAMIC": "vault_dynamic",
         "VAULT_OIDC": "vault_dynamic",
         "VAULT_APPROLE": "vault_approle",
+        "BROKER_ECA": "broker_eca",
+        "BROKER_ON_DEMAND": "broker_on_demand",
+        "BROKER": "broker_eca",
     }
     strategy_slug = strategy_slug_map.get(strategy.upper(), strategy.lower())
     test_run_id = f"run_{strategy_slug}_{scenario}_c{concurrency}_{timestamp_str}"
@@ -331,7 +334,7 @@ def run_experiment(gitlab: GitLabController, prom: PrometheusCollector,
 def main():
     parser = argparse.ArgumentParser(description="CI/CD Credential Benchmark Orchestrator (v2.3)")
     parser.add_argument("--scenario", default="baseline", choices=["baseline", "credential_lifecycle", "lifecycle", "high_freq", "thundering_herd", "all"])
-    parser.add_argument("--strategy", default="all", choices=ALL_STRATEGIES + ["all", "VAULT_APPROLE", "VAULT_OIDC", "VAULT_DYNAMIC", "VAULT_KV", "VAULT_STATIC"])
+    parser.add_argument("--strategy", default="all", choices=ALL_STRATEGIES + ["all", "VAULT_APPROLE", "VAULT_OIDC", "VAULT_DYNAMIC", "VAULT_KV", "VAULT_STATIC", "BROKER"])
     parser.add_argument("--concurrencies", nargs="+", type=int, default=[10, 25, 50], help="Concurrency levels for thundering herd")
     parser.add_argument("--lifecycle-delay", type=float, default=5.0, help="Delay in seconds between phases in lifecycle scenario")
     parser.add_argument("--gitlab-url", default=GITLAB_URL)

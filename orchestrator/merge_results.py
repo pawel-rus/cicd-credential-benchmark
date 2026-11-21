@@ -66,7 +66,7 @@ def merge_csv_directory(source_dir: str, target_file: str, id_column: str = "tes
                         # Backfill HTTP request counts if missing from older runs
                         if "auth_http_requests" not in row or not row.get("auth_http_requests"):
                             strat = row.get("strategy", "")
-                            if strat == "STATIC_BASELINE" or (strat.startswith("STATIC") and "VAULT" not in strat):
+                            if strat == "STATIC_BASELINE" or (strat.startswith("STATIC") and "VAULT" not in strat) or "BROKER" in strat:
                                 row["auth_http_requests"] = "0"
                             elif "OIDC" in strat and "VAULT" not in strat:
                                 row["auth_http_requests"] = "1"

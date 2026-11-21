@@ -326,6 +326,9 @@ def resolve_metric_filepath(results_base_dir: str, scenario: str, strategy: str,
         "VAULT_DYNAMIC": "vault_dynamic",
         "VAULT_OIDC": "vault_dynamic",
         "VAULT_APPROLE": "vault_approle",
+        "BROKER_ECA": "broker_eca",
+        "BROKER_ON_DEMAND": "broker_on_demand",
+        "BROKER": "broker_eca",
     }
     strategy_dir = strategy_slug_map.get(strategy.upper(), strategy.lower())
 

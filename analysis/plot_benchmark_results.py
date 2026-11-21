@@ -57,6 +57,20 @@ STRATEGIES = {
         "marker": "D",
         "linestyle": "-",
     },
+    "BROKER_ECA": {
+        "name": "Pipeline Broker (PICB + ECA) [Author]",
+        "short_name": "PICB + ECA",
+        "color": "#059669",     # Emerald Green
+        "marker": "*",
+        "linestyle": "-",
+    },
+    "BROKER_ON_DEMAND": {
+        "name": "Pipeline Broker (On-Demand)",
+        "short_name": "PICB (On-Demand)",
+        "color": "#0d9488",     # Teal
+        "marker": "v",
+        "linestyle": "--",
+    },
 }
 
 # Unified styling matching plot_scenario1.py guidelines
@@ -211,7 +225,8 @@ def plot_02_concurrency_scalability(df_micro: pd.DataFrame, out_dir: str):
 
     # Logarithmic scaling to visualize microsecond static baseline alongside 2.7s OIDC spike
     ax.set_yscale('log')
-    ax.get_yaxis().set_major_formatter(plt.ScalarFormatter())
+    from matplotlib.ticker import FuncFormatter
+    ax.yaxis.set_major_formatter(FuncFormatter(lambda y, _: f"{y:g}"))
     ax.yaxis.set_minor_locator(plt.NullLocator())
 
     ax.grid(True, zorder=0)
@@ -524,7 +539,8 @@ def plot_08_master_combined_grid(df_micro: pd.DataFrame, df_macro: pd.DataFrame,
     ax_a.set_xticks(concs)
     ax_a.get_xaxis().set_major_formatter(plt.ScalarFormatter())
     ax_a.set_yscale('log')
-    ax_a.get_yaxis().set_major_formatter(plt.ScalarFormatter())
+    from matplotlib.ticker import FuncFormatter
+    ax_a.yaxis.set_major_formatter(FuncFormatter(lambda y, _: f"{y:g}"))
     ax_a.yaxis.set_minor_locator(plt.NullLocator())
     ax_a.grid(True)
     ax_a.legend(loc="upper left", frameon=True, facecolor='white', edgecolor='#e0e0e0', fontsize=9)
@@ -604,6 +620,72 @@ def plot_08_master_combined_grid(df_micro: pd.DataFrame, df_macro: pd.DataFrame,
     plt.close(fig)
 
 
+def plot_09_broker_acceleration_comparison(df_micro: pd.DataFrame, out_dir: str):
+    """
+    Figure 9: Author's Novel Contribution - PICB + ECA vs Direct Federated OIDC.
+    Demonstrates empirical mitigation of Thundering Herd contention and speedup factor.
+    """
+    if "BROKER_ECA" not in df_micro["strategy"].unique():
+        print("  [*] Note: BROKER_ECA data not yet present in master dataset. Skipping plot_09 for now.")
+        return
+
+    df = df_micro[df_micro["scenario"].isin(["baseline", "thundering_herd"])].copy()
+    concs = sorted(df["concurrency_level"].astype(int).unique())
+
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(13.5, 5.5))
+
+    # Panel A: Auth Latency Comparison
+    for strat in ["FEDERATED_OIDC", "BROKER_ECA", "BROKER_ON_DEMAND"]:
+        if strat not in df["strategy"].unique():
+            continue
+        meta = STRATEGIES[strat]
+        s_data = df[df["strategy"] == strat]
+        grouped = s_data.groupby("concurrency_level")["auth_time_ms"]
+        means = grouped.mean().reindex(concs)
+        stds = grouped.std().fillna(0.0).reindex(concs)
+
+        ax1.errorbar(
+            concs, means.values, yerr=stds.values,
+            label=meta["name"], color=meta["color"],
+            fmt=f"{meta['marker']}{meta['linestyle']}",
+            linewidth=2.4, markersize=8, markeredgecolor='white', markeredgewidth=1.2,
+            capsize=4.5, elinewidth=1.4, alpha=0.95
+        )
+
+    ax1.set_xlabel("Concurrency Level ($c$) [Workers]", fontweight='bold')
+    ax1.set_ylabel("Authentication Latency [ms]", fontweight='bold')
+    ax1.set_title("A: Authentication Latency (Direct OIDC vs PICB Broker)", fontweight='bold', pad=10)
+    ax1.set_xticks(concs)
+    ax1.grid(True)
+    ax1.legend(loc="upper left", frameon=True, facecolor='white', edgecolor='#e0e0e0')
+
+    # Panel B: Speedup Factor / Latency Reduction
+    oidc_means = df[df["strategy"] == "FEDERATED_OIDC"].groupby("concurrency_level")["auth_time_ms"].mean()
+    broker_means = df[df["strategy"] == "BROKER_ECA"].groupby("concurrency_level")["auth_time_ms"].mean()
+
+    speedups = []
+    valid_concs = []
+    for c in concs:
+        if c in oidc_means.index and c in broker_means.index and broker_means[c] > 0:
+            speedups.append(oidc_means[c] / broker_means[c])
+            valid_concs.append(c)
+
+    if speedups:
+        bars = ax2.bar([str(c) for c in valid_concs], speedups, color="#059669", edgecolor="#064e3b", width=0.45, alpha=0.9)
+        for bar in bars:
+            h = bar.get_height()
+            ax2.text(bar.get_x() + bar.get_width()/2., h + max(speedups)*0.02,
+                     f"{h:.1f}x", ha='center', va='bottom', fontweight='bold', fontsize=10, color="#064e3b")
+        ax2.set_xlabel("Concurrency Level ($c$)", fontweight='bold')
+        ax2.set_ylabel("Speedup Factor ($T_{Direct} / T_{Broker}$)", fontweight='bold')
+        ax2.set_title("B: Speedup Factor Achieved via Early Acquisition (ECA)", fontweight='bold', pad=10)
+        ax2.grid(True, axis='y')
+
+    plt.tight_layout()
+    save_multiformat_figure(fig, os.path.join(out_dir, "plot_09_broker_acceleration_comparison"))
+    plt.close(fig)
+
+
 # ===========================================================================
 # 3. MAIN RUNNER
 # ===========================================================================
@@ -644,6 +726,7 @@ def main():
     plot_06_server_telemetry_macro(df_macro, out_dir)
     plot_07_network_wire_traffic(df_micro, out_dir)
     plot_08_master_combined_grid(df_micro, df_macro, out_dir)
+    plot_09_broker_acceleration_comparison(df_micro, out_dir)
 
     print("=" * 80)
     print(f"[✓] Successfully generated complete suite of 8 academic publication figures!")

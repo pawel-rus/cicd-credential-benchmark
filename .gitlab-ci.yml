@@ -8,6 +8,8 @@ variables:
       - "VAULT_DYNAMIC_STS"
       - "VAULT_APPROLE"
       - "VAULT_OIDC"
+      - "BROKER_ECA"
+      - "BROKER_ON_DEMAND"
     description: "Authentication strategy selection for current benchmark run"
   SCENARIO:
     value: "baseline"
@@ -80,3 +82,15 @@ run-vault-dynamic:
     forward:
       yaml_variables: true
       pipeline_variables: true
+
+run-broker:
+  stage: execute-benchmarks
+  rules:
+    - if: '$AUTH_STRATEGY == "BROKER_ECA" || $AUTH_STRATEGY == "BROKER_ON_DEMAND" || $AUTH_STRATEGY == "BROKER"'
+  trigger:
+    include: pipelines/auth-broker.yml
+    strategy: depend
+    forward:
+      yaml_variables: true
+      pipeline_variables: true
+
