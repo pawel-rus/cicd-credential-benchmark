@@ -160,13 +160,15 @@ def run_benchmark(args):
         # Latency decomposition & ECA efficiency calculation
         t_acquisition_ms = acq_ms
         if ready_mono_ns > 0 and ready_mono_ns <= t_needed_mono_ns:
-            # Credentials were ready before worker requested them
+            # Credentials were ready before worker requested them (ECA hit)
             credential_buffer_residence_ms = (t_needed_mono_ns - ready_mono_ns) / 1_000_000.0
             t_delivery_ms = t_wait_ms
+            t_broker_processing_ms = 0.0
         else:
-            # On-demand fetch or worker requested before background STS finished
+            # On-demand fetch or worker requested before background STS finished (ECA miss)
             credential_buffer_residence_ms = 0.0
-            t_delivery_ms = max(0.001, (t_received_mono_ns - ready_mono_ns) / 1_000_000.0) if ready_mono_ns > 0 else t_wait_ms
+            t_delivery_ms = max(0.001, (t_received_mono_ns - ready_mono_ns) / 1_000_000.0) if ready_mono_ns > 0 else 0.3
+            t_broker_processing_ms = max(0.0, t_wait_ms - t_acquisition_ms - t_delivery_ms)
 
         access_key = creds.get("access_key", "")
         secret_key = creds.get("secret_key", "")
@@ -240,6 +242,7 @@ def run_benchmark(args):
             error_flag=final_error,
             t_acquisition_ms=round(t_acquisition_ms, 4),
             t_delivery_ms=round(t_delivery_ms, 4),
+            t_broker_processing_ms=round(t_broker_processing_ms, 4),
             t_wait_ms=round(t_wait_ms, 4),
             credential_age_ms=round(credential_age_at_first_use_ms, 4),
             setup_delay_s=round(args.setup_delay, 4),

@@ -75,6 +75,7 @@ class MicroMetricRecord:
     # --- Rigorous ECA & Latency Decomposition Fields ---
     t_acquisition_ms: float = 0.0
     t_delivery_ms: float = 0.0
+    t_broker_processing_ms: float = 0.0
     t_wait_ms: float = 0.0
     credential_age_ms: float = 0.0
     setup_delay_s: float = 0.0

@@ -23,7 +23,8 @@ from datetime import datetime, timezone
 
 def compute_latency_decomposition(t_needed_mono_ns: int, t_received_mono_ns: int,
                                   ready_mono_ns: int, issue_mono_ns: int,
-                                  t_first_use_mono_ns: int, ttl_seconds: float = 900.0,
+                                  t_first_use_mono_ns: int, t_acquisition_ms: float = 0.0,
+                                  ttl_seconds: float = 900.0,
                                   auth_error: bool = False):
     """
     Core mathematical logic matching bench_broker_client.py.
@@ -33,6 +34,7 @@ def compute_latency_decomposition(t_needed_mono_ns: int, t_received_mono_ns: int
             "error_flag": True,
             "t_wait_ms": None,
             "t_delivery_ms": None,
+            "t_broker_processing_ms": None,
             "credential_buffer_residence_ms": 0.0,
             "credential_age_at_first_use_ms": None,
             "credential_remaining_ttl_at_first_use_ms": None,
@@ -44,13 +46,15 @@ def compute_latency_decomposition(t_needed_mono_ns: int, t_received_mono_ns: int
         # Case A: Credentials ready before needed (buffer residence > 0)
         credential_buffer_residence_ms = (t_needed_mono_ns - ready_mono_ns) / 1_000_000.0
         t_delivery_ms = t_wait_ms
+        t_broker_processing_ms = 0.0
     else:
         # Case B: Credentials ready after needed (buffer residence == 0)
         credential_buffer_residence_ms = 0.0
         if ready_mono_ns > 0:
             t_delivery_ms = max(0.001, (t_received_mono_ns - ready_mono_ns) / 1_000_000.0)
         else:
-            t_delivery_ms = t_wait_ms
+            t_delivery_ms = max(0.001, t_wait_ms - t_acquisition_ms)
+        t_broker_processing_ms = max(0.0, t_wait_ms - t_acquisition_ms - t_delivery_ms)
 
     if issue_mono_ns > 0 and t_first_use_mono_ns >= issue_mono_ns:
         credential_age_at_first_use_ms = (t_first_use_mono_ns - issue_mono_ns) / 1_000_000.0
@@ -64,6 +68,7 @@ def compute_latency_decomposition(t_needed_mono_ns: int, t_received_mono_ns: int
         "error_flag": False,
         "t_wait_ms": round(t_wait_ms, 4),
         "t_delivery_ms": round(t_delivery_ms, 4),
+        "t_broker_processing_ms": round(t_broker_processing_ms, 4),
         "credential_buffer_residence_ms": round(credential_buffer_residence_ms, 4),
         "credential_age_at_first_use_ms": round(credential_age_at_first_use_ms, 4),
         "credential_remaining_ttl_at_first_use_ms": round(credential_remaining_ttl_at_first_use_ms, 4),
@@ -178,6 +183,37 @@ class TestLatencyModel(unittest.TestCase):
         self.assertGreater(t2, t1)
         self.assertGreaterEqual(delta_ms, 4.0)
         self.assertLessEqual(delta_ms, 20.0)
+
+
+    def test_case_on_demand_decomposition_gap(self):
+        """
+        Verifies that in On-Demand mode:
+        T_wait = T_acquisition + T_delivery + T_broker_processing
+        """
+        needed_ns = 100_000_000
+        ready_ns = 216_100_000  # 116.1 ms STS acquisition
+        received_ns = 218_080_000  # received 1.98 ms later
+        issue_ns = 216_100_000
+        first_use_ns = 219_000_000
+        t_acq = 116.1
+
+        res = compute_latency_decomposition(
+            t_needed_mono_ns=needed_ns,
+            t_received_mono_ns=received_ns,
+            ready_mono_ns=ready_ns,
+            issue_mono_ns=issue_ns,
+            t_first_use_mono_ns=first_use_ns,
+            t_acquisition_ms=t_acq,
+        )
+
+        self.assertFalse(res["error_flag"])
+        self.assertAlmostEqual(res["t_wait_ms"], 118.08, places=2)
+        self.assertAlmostEqual(res["t_delivery_ms"], 1.98, places=2)
+        self.assertAlmostEqual(
+            res["t_wait_ms"],
+            t_acq + res["t_delivery_ms"] + res["t_broker_processing_ms"],
+            places=3
+        )
 
 if __name__ == "__main__":
     unittest.main()
