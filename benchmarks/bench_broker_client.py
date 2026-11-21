@@ -132,7 +132,7 @@ def run_benchmark(args):
         # STEP 3A: RETRIEVE CREDENTIALS FROM BROKER VIA UDS (/dev/shm)
         # -------------------------------------------------------------
         tracemalloc.start()
-        t_needed_epoch_ns = time.time_ns()
+        t_needed_mono_ns = time.monotonic_ns()
         t_auth_start = time.perf_counter_ns()
 
         retrieve_payload = {
@@ -142,8 +142,9 @@ def run_benchmark(args):
         }
         resp = send_uds_command(sock_path, retrieve_payload, timeout=30.0)
 
+        t_received_mono_ns = time.monotonic_ns()
         t_auth_end = time.perf_counter_ns()
-        t_wait_ms = (t_auth_end - t_auth_start) / 1_000_000.0
+        t_wait_ms = (t_received_mono_ns - t_needed_mono_ns) / 1_000_000.0
         _, peak_heap_bytes = tracemalloc.get_traced_memory()
         tracemalloc.stop()
         auth_heap_kb = round(peak_heap_bytes / 1024.0, 3)
@@ -151,18 +152,21 @@ def run_benchmark(args):
         status = resp.get("status", "")
         creds = resp.get("credentials", {})
         acq_ms = float(resp.get("acquisition_ms", resp.get("early_acq_ms", 0.0)))
-        ready_epoch_ns = int(resp.get("ready_epoch_ns", 0))
+        ready_mono_ns = int(resp.get("ready_mono_ns", 0))
+        issue_mono_ns = int(resp.get("issue_mono_ns", 0))
+        issue_utc_str = resp.get("issue_utc", "")
+        ttl_seconds = float(resp.get("ttl_seconds", 900.0))
 
         # Latency decomposition & ECA efficiency calculation
         t_acquisition_ms = acq_ms
-        if ready_epoch_ns > 0 and ready_epoch_ns <= t_needed_epoch_ns:
+        if ready_mono_ns > 0 and ready_mono_ns <= t_needed_mono_ns:
             # Credentials were ready before worker requested them
-            credential_age_ms = (t_needed_epoch_ns - ready_epoch_ns) / 1_000_000.0
+            credential_buffer_residence_ms = (t_needed_mono_ns - ready_mono_ns) / 1_000_000.0
             t_delivery_ms = t_wait_ms
         else:
             # On-demand fetch or worker requested before background STS finished
-            credential_age_ms = 0.0
-            t_delivery_ms = max(0.001, t_wait_ms - t_acquisition_ms)
+            credential_buffer_residence_ms = 0.0
+            t_delivery_ms = max(0.001, (t_received_mono_ns - ready_mono_ns) / 1_000_000.0) if ready_mono_ns > 0 else t_wait_ms
 
         access_key = creds.get("access_key", "")
         secret_key = creds.get("secret_key", "")
@@ -175,6 +179,15 @@ def run_benchmark(args):
         # -------------------------------------------------------------
         # STEP 3B: TARGET CALL (MinIO S3 ListBuckets with Session Token)
         # -------------------------------------------------------------
+        t_first_use_mono_ns = time.monotonic_ns()
+        t_first_use_utc = datetime.now(timezone.utc).isoformat()
+        if issue_mono_ns > 0:
+            credential_age_at_first_use_ms = max(0.0, (t_first_use_mono_ns - issue_mono_ns) / 1_000_000.0)
+        else:
+            credential_age_at_first_use_ms = 0.0
+        credential_ttl_ms = ttl_seconds * 1000.0
+        credential_remaining_ttl_at_first_use_ms = max(0.0, credential_ttl_ms - credential_age_at_first_use_ms)
+
         target_res = execute_minio_s3_call(
             endpoint=args.minio_endpoint,
             access_key=access_key,
@@ -228,8 +241,14 @@ def run_benchmark(args):
             t_acquisition_ms=round(t_acquisition_ms, 4),
             t_delivery_ms=round(t_delivery_ms, 4),
             t_wait_ms=round(t_wait_ms, 4),
-            credential_age_ms=round(credential_age_ms, 4),
+            credential_age_ms=round(credential_age_at_first_use_ms, 4),
             setup_delay_s=round(args.setup_delay, 4),
+            credential_buffer_residence_ms=round(credential_buffer_residence_ms, 4),
+            credential_age_at_first_use_ms=round(credential_age_at_first_use_ms, 4),
+            credential_ttl_ms=round(credential_ttl_ms, 4),
+            credential_remaining_ttl_at_first_use_ms=round(credential_remaining_ttl_at_first_use_ms, 4),
+            credential_issue_timestamp=issue_utc_str,
+            credential_first_use_timestamp=t_first_use_utc,
         )
 
         save_micro_metric(csv_path, record)

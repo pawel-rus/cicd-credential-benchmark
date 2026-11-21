@@ -53,7 +53,12 @@ class PipelineCredentialBroker:
         self.credentials_cache = {}      # job_id -> creds_dict
         self.pending_tasks = {}          # job_id -> asyncio.Task / Future
         self.early_acq_times = {}        # job_id -> early_acq_ms
-        self.ready_timestamps = {}       # job_id -> time.time_ns()
+        self.queue_wait_times = {}       # job_id -> queue_wait_ms
+        self.ready_mono_ns = {}          # job_id -> time.monotonic_ns()
+        self.issue_mono_ns = {}          # job_id -> time.monotonic_ns()
+        self.issue_utc = {}              # job_id -> ISO string
+        self.active_sts_count = 0
+        self.peak_concurrent_sts = 0
         self.delivered_jobs = set()       # set of job_ids that called RETRIEVE
         self.done_jobs = set()            # set of job_ids that called DONE
 
@@ -137,26 +142,49 @@ class PipelineCredentialBroker:
             return {}, (t1 - t0) / 1_000_000.0, True
 
     async def fetch_credentials_worker(self, job_id: str, jwt_token: str):
-        """Asynchronously executes STS exchange (guarded by semaphore if traffic shaping enabled)."""
+        """Asynchronously executes STS exchange (guarded by concurrency limiting if enabled)."""
         loop = asyncio.get_running_loop()
+        t_q_start = time.monotonic_ns()
+
         if self.semaphore is not None:
             async with self.semaphore:
+                t_q_end = time.monotonic_ns()
+                q_wait_ms = (t_q_end - t_q_start) / 1_000_000.0
+                self.active_sts_count += 1
+                if self.active_sts_count > self.peak_concurrent_sts:
+                    self.peak_concurrent_sts = self.active_sts_count
+                try:
+                    creds, acq_ms, err = await loop.run_in_executor(
+                        self.thread_pool, self._sync_fetch_sts, jwt_token, job_id
+                    )
+                finally:
+                    self.active_sts_count -= 1
+        else:
+            q_wait_ms = 0.0
+            self.active_sts_count += 1
+            if self.active_sts_count > self.peak_concurrent_sts:
+                self.peak_concurrent_sts = self.active_sts_count
+            try:
                 creds, acq_ms, err = await loop.run_in_executor(
                     self.thread_pool, self._sync_fetch_sts, jwt_token, job_id
                 )
-        else:
-            creds, acq_ms, err = await loop.run_in_executor(
-                self.thread_pool, self._sync_fetch_sts, jwt_token, job_id
-            )
+            finally:
+                self.active_sts_count -= 1
 
+        now_mono = time.monotonic_ns()
+        now_utc = datetime.now(timezone.utc).isoformat()
         self.early_acq_times[job_id] = acq_ms
-        self.ready_timestamps[job_id] = time.time_ns()
+        self.queue_wait_times[job_id] = q_wait_ms
+        self.issue_mono_ns[job_id] = now_mono
+        self.ready_mono_ns[job_id] = now_mono
+        self.issue_utc[job_id] = now_utc
+
         if not err and creds:
             self.credentials_cache[job_id] = creds
-            print(f"[broker] -> Pre-fetched credentials for job {job_id} in {acq_ms:.2f} ms")
+            print(f"[broker] -> Acquired credentials for job {job_id} in {acq_ms:.2f} ms (queue wait: {q_wait_ms:.2f} ms)")
         else:
             self.credentials_cache[job_id] = {"error": "STS exchange failed"}
-            print(f"[broker] [!] Failed to pre-fetch credentials for job {job_id}", file=sys.stderr)
+            print(f"[broker] [!] Failed to acquire credentials for job {job_id}", file=sys.stderr)
 
     async def handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
         """Handles incoming IPC requests over Unix Domain Socket."""
@@ -203,7 +231,10 @@ class PipelineCredentialBroker:
 
                     creds = self.credentials_cache.get(job_id, {})
                     acq_ms = self.early_acq_times.get(job_id, 0.0)
-                    ready_ns = self.ready_timestamps.get(job_id, time.time_ns())
+                    q_wait_ms = self.queue_wait_times.get(job_id, 0.0)
+                    ready_mono = self.ready_mono_ns.get(job_id, time.monotonic_ns())
+                    issue_mono = self.issue_mono_ns.get(job_id, time.monotonic_ns())
+                    issue_utc_str = self.issue_utc.get(job_id, datetime.now(timezone.utc).isoformat())
 
                     if "error" in creds or not creds:
                         resp = {"status": "ERROR", "message": creds.get("error", "Unknown auth failure"), "job_id": job_id}
@@ -214,7 +245,11 @@ class PipelineCredentialBroker:
                             "credentials": creds,
                             "early_acq_ms": round(acq_ms, 3),
                             "acquisition_ms": round(acq_ms, 3),
-                            "ready_epoch_ns": ready_ns,
+                            "queue_wait_ms": round(q_wait_ms, 3),
+                            "ready_mono_ns": ready_mono,
+                            "issue_mono_ns": issue_mono,
+                            "issue_utc": issue_utc_str,
+                            "ttl_seconds": 900,
                         }
                         self.delivered_jobs.add(job_id)
 
@@ -335,6 +370,7 @@ class PipelineCredentialBroker:
         print(f"[broker]   Total STS Exchanges:     {len(acq_times)}")
         print(f"[broker]   Avg Background STS Time: {avg_sts} ms")
         print(f"[broker]   Min / Max STS Time:      {min_sts} ms / {max_sts} ms")
+        print(f"[broker]   Peak Concurrent STS:     {self.peak_concurrent_sts}")
         print(f"[broker]   Total Broker Lifetime:   {total_lifetime} s")
         print(f"[broker] =======================================================================")
 
@@ -344,8 +380,8 @@ class PipelineCredentialBroker:
             os.makedirs(macro_dir, exist_ok=True)
             batch_csv = os.path.join(macro_dir, f"broker_batch_{self.pipeline_id}.csv")
             with open(batch_csv, "w", encoding="utf-8") as bf:
-                bf.write("pipeline_id,strategy,expected_jobs,sts_exchanges,avg_sts_ms,min_sts_ms,max_sts_ms,total_broker_lifetime_s\n")
-                bf.write(f"{self.pipeline_id},{self.strategy},{self.expected_jobs},{len(acq_times)},{avg_sts},{min_sts},{max_sts},{total_lifetime}\n")
+                bf.write("pipeline_id,strategy,expected_jobs,sts_exchanges,peak_concurrent_sts,avg_sts_ms,min_sts_ms,max_sts_ms,total_broker_lifetime_s\n")
+                bf.write(f"{self.pipeline_id},{self.strategy},{self.expected_jobs},{len(acq_times)},{self.peak_concurrent_sts},{avg_sts},{min_sts},{max_sts},{total_lifetime}\n")
         except Exception as e:
             print(f"[broker] Warning: Failed to write broker batch telemetry: {e}", file=sys.stderr)
 

@@ -125,6 +125,8 @@ def run_benchmark(args):
 
         access_key, secret_key, session_token, parse_error = parse_sts_credentials(sts_res.body)
         t_auth_end = time.perf_counter_ns()
+        t_issue_mono_ns = time.monotonic_ns()
+        issue_utc = datetime.now(timezone.utc).isoformat()
         auth_time_ms = (t_auth_end - t_auth_start) / 1_000_000.0
         _, peak_heap_bytes = tracemalloc.get_traced_memory()
         tracemalloc.stop()
@@ -137,6 +139,12 @@ def run_benchmark(args):
         # -------------------------------------------------------------
         # STEP 2: TARGET CALL (MinIO S3 ListBuckets with Session Token)
         # -------------------------------------------------------------
+        t_first_use_mono_ns = time.monotonic_ns()
+        first_use_utc = datetime.now(timezone.utc).isoformat()
+        credential_age_at_first_use_ms = max(0.0, (t_first_use_mono_ns - t_issue_mono_ns) / 1_000_000.0)
+        credential_ttl_ms = float(args.duration_seconds) * 1000.0
+        credential_remaining_ttl_at_first_use_ms = max(0.0, credential_ttl_ms - credential_age_at_first_use_ms)
+
         target_res = execute_minio_s3_call(
             endpoint=args.minio_endpoint,
             access_key=access_key,
@@ -189,8 +197,14 @@ def run_benchmark(args):
             t_acquisition_ms=round(auth_time_ms, 4),
             t_delivery_ms=0.0,
             t_wait_ms=round(auth_time_ms, 4),
-            credential_age_ms=0.0,
+            credential_age_ms=round(credential_age_at_first_use_ms, 4),
             setup_delay_s=0.0,
+            credential_buffer_residence_ms=0.0,
+            credential_age_at_first_use_ms=round(credential_age_at_first_use_ms, 4),
+            credential_ttl_ms=round(credential_ttl_ms, 4),
+            credential_remaining_ttl_at_first_use_ms=round(credential_remaining_ttl_at_first_use_ms, 4),
+            credential_issue_timestamp=issue_utc,
+            credential_first_use_timestamp=first_use_utc,
         )
 
         save_micro_metric(csv_path, record)

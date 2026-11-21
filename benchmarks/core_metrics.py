@@ -78,6 +78,12 @@ class MicroMetricRecord:
     t_wait_ms: float = 0.0
     credential_age_ms: float = 0.0
     setup_delay_s: float = 0.0
+    credential_buffer_residence_ms: float = 0.0
+    credential_age_at_first_use_ms: float = 0.0
+    credential_ttl_ms: float = 0.0
+    credential_remaining_ttl_at_first_use_ms: float = 0.0
+    credential_issue_timestamp: str = ""
+    credential_first_use_timestamp: str = ""
 
 # =====================================================================
 # THUNDERING HERD SYNCHRONIZATION BARRIER (/dev/shm)
