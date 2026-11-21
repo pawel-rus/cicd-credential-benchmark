@@ -57,19 +57,33 @@ STRATEGIES = {
         "marker": "D",
         "linestyle": "-",
     },
-    "BROKER_ECA": {
-        "name": "Pipeline Broker (PICB + ECA) [Author]",
-        "short_name": "PICB + ECA",
+    "BROKER_ECA_TS": {
+        "name": "Pipeline Broker (PICB: ECA + TS) [Full Author]",
+        "short_name": "PICB (ECA+TS)",
         "color": "#059669",     # Emerald Green
         "marker": "*",
         "linestyle": "-",
     },
-    "BROKER_ON_DEMAND": {
-        "name": "Pipeline Broker (On-Demand)",
-        "short_name": "PICB (On-Demand)",
+    "BROKER_ECA": {
+        "name": "Pipeline Broker (ECA only, no TS)",
+        "short_name": "PICB (ECA)",
+        "color": "#10b981",     # Sea Green
+        "marker": "p",
+        "linestyle": "-",
+    },
+    "BROKER_ON_DEMAND_TS": {
+        "name": "Pipeline Broker (On-Demand + TS)",
+        "short_name": "PICB (OD+TS)",
         "color": "#0d9488",     # Teal
         "marker": "v",
         "linestyle": "--",
+    },
+    "BROKER_ON_DEMAND": {
+        "name": "Pipeline Broker (On-Demand, no TS)",
+        "short_name": "PICB (On-Demand)",
+        "color": "#06b6d4",     # Cyan
+        "marker": "x",
+        "linestyle": ":",
     },
 }
 
@@ -652,6 +666,12 @@ def plot_09_broker_acceleration_comparison(df_micro: pd.DataFrame, out_dir: str)
             capsize=4.5, elinewidth=1.4, alpha=0.95
         )
 
+        if strat == "BROKER_ECA":
+            gen_means = s_data.groupby("concurrency_level")["secret_gen_ms"].mean().reindex(concs)
+            if gen_means.fillna(0).max() > 0:
+                ax1.plot(concs, gen_means.values, label="PICB Background STS Time (Hidden)",
+                         color="#0d9488", linestyle=":", marker="x", linewidth=1.8, alpha=0.85)
+
     ax1.set_xlabel("Concurrency Level ($c$) [Workers]", fontweight='bold')
     ax1.set_ylabel("Authentication Latency [ms]", fontweight='bold')
     ax1.set_title("A: Authentication Latency (Direct OIDC vs PICB Broker)", fontweight='bold', pad=10)
@@ -683,6 +703,122 @@ def plot_09_broker_acceleration_comparison(df_micro: pd.DataFrame, out_dir: str)
 
     plt.tight_layout()
     save_multiformat_figure(fig, os.path.join(out_dir, "plot_09_broker_acceleration_comparison"))
+    plt.close(fig)
+
+
+def plot_10_ablation_matrix_breakdown(df: pd.DataFrame, out_dir: str):
+    """
+    Plot 10: 5-Variant Ablation Matrix Breakdown (ECA vs Traffic Shaping Decomposition).
+    Decouples Early Credential Acquisition (ECA) from Traffic Shaping (TS):
+      1. Direct OIDC (No Broker, No ECA, No TS)
+      2. Broker On-Demand (Broker=YES, ECA=NO, TS=NO)
+      3. Broker On-Demand + TS (Broker=YES, ECA=NO, TS=YES)
+      4. Broker ECA (Broker=YES, ECA=YES, TS=NO)
+      5. Broker ECA + TS (Broker=YES, ECA=YES, TS=YES) [Full Architecture]
+    Compares dual perspectives: Worker Waiting Time (T_wait) vs Infrastructure Acquisition Time (T_acq).
+    """
+    fig, ax = plt.subplots(figsize=(10, 5.5))
+    
+    ablation_strats = [
+        ("FEDERATED_OIDC", "Direct OIDC\n(Baseline)", "#2563eb"),
+        ("BROKER_ON_DEMAND", "Broker\nOn-Demand", "#06b6d4"),
+        ("BROKER_ON_DEMAND_TS", "Broker On-Demand\n+ Traffic Shaping", "#0d9488"),
+        ("BROKER_ECA", "Broker ECA\n(No TS)", "#10b981"),
+        ("BROKER_ECA_TS", "Broker ECA\n+ Traffic Shaping", "#059669"),
+    ]
+
+    # Look for highest available concurrency or c=50
+    sub_df = df[df["scenario"] == "thundering_herd"]
+    if sub_df.empty:
+        sub_df = df
+    
+    available_concs = sorted(sub_df["concurrency_level"].unique())
+    target_c = available_concs[-1] if available_concs else 50
+    sub_c = sub_df[sub_df["concurrency_level"] == target_c]
+
+    labels = []
+    t_waits = []
+    t_acqs = []
+    colors = []
+
+    for strat_key, display_label, col in ablation_strats:
+        sdata = sub_c[sub_c["strategy"] == strat_key]
+        if not sdata.empty:
+            labels.append(display_label)
+            colors.append(col)
+            # Worker waiting time
+            wait_val = sdata["t_wait_ms"].mean() if "t_wait_ms" in sdata.columns and sdata["t_wait_ms"].notna().any() else sdata["auth_time_ms"].mean()
+            # Infrastructure acquisition time
+            if "t_acquisition_ms" in sdata.columns and sdata["t_acquisition_ms"].notna().any():
+                acq_val = sdata["t_acquisition_ms"].mean()
+            elif "secret_gen_ms" in sdata.columns and sdata["secret_gen_ms"].notna().any():
+                acq_val = sdata["secret_gen_ms"].mean()
+            else:
+                acq_val = wait_val
+            t_waits.append(wait_val)
+            t_acqs.append(acq_val if acq_val > 0 else wait_val)
+
+    if not labels:
+        plt.close(fig)
+        return
+
+    x = np.arange(len(labels))
+    width = 0.35
+
+    rects1 = ax.bar(x - width/2, t_waits, width, label='Worker Latency $T_{wait}$ (ms)', color=colors, alpha=0.9, edgecolor='#1f2937')
+    rects2 = ax.bar(x + width/2, t_acqs, width, label='STS Acquisition $T_{acquisition}$ (ms)', color='#9ca3af', alpha=0.7, hatch='//', edgecolor='#4b5563')
+
+    ax.set_ylabel('Latency (ms, Log Scale)', fontweight='bold')
+    ax.set_title(f'Dual-Perspective Latency Decomposition: 5-Variant Ablation ($c={target_c}$)', fontweight='bold', pad=12)
+    ax.set_xticks(x)
+    ax.set_xticklabels(labels, fontweight='bold', fontsize=9.5)
+    ax.set_yscale('log')
+    ax.yaxis.set_major_formatter(ticker.FuncFormatter(lambda y, _: f"{y:g}"))
+    ax.legend(loc='upper right', frameon=True)
+    ax.grid(True, axis='y', linestyle='--', alpha=0.4)
+
+    # Add numeric labels on bars
+    for bar in rects1:
+        h = bar.get_height()
+        ax.text(bar.get_x() + bar.get_width()/2., h * 1.15, f"{h:.1f}", ha='center', va='bottom', fontsize=8.5, fontweight='bold')
+
+    plt.tight_layout()
+    save_multiformat_figure(fig, os.path.join(out_dir, "plot_10_ablation_matrix_breakdown"))
+    plt.close(fig)
+
+
+def plot_11_setup_delay_sensitivity(df: pd.DataFrame, out_dir: str):
+    """
+    Plot 11: ECA Sensitivity Curve (T_wait vs Worker Setup Window Delay).
+    Demonstrates that once worker dependency initialization time (setup_delay_s)
+    exceeds STS acquisition time (~10-20ms), ECA completely masks latency.
+    """
+    if "setup_delay_s" not in df.columns:
+        return
+
+    delays = sorted(df["setup_delay_s"].dropna().unique())
+    if len(delays) < 2:
+        return
+
+    fig, ax = plt.subplots(figsize=(8.5, 5))
+    for strat in ["FEDERATED_OIDC", "BROKER_ECA_TS", "BROKER_ECA"]:
+        sub = df[df["strategy"] == strat]
+        if sub.empty:
+            continue
+        cfg = STRATEGIES.get(strat, {"color": "#333333", "marker": "o", "short_name": strat})
+        means = sub.groupby("setup_delay_s")["auth_time_ms"].mean()
+        ax.plot(means.index, means.values, marker=cfg["marker"], color=cfg["color"], label=cfg["short_name"], linewidth=2, markersize=8)
+
+    ax.set_xlabel('Simulated Worker Setup / Dependency Window (seconds)', fontweight='bold')
+    ax.set_ylabel('Worker Perceived Latency $T_{wait}$ (ms, Log Scale)', fontweight='bold')
+    ax.set_title('ECA Latency Masking Sensitivity vs Setup Window Duration', fontweight='bold', pad=12)
+    ax.set_yscale('log')
+    ax.yaxis.set_major_formatter(ticker.FuncFormatter(lambda y, _: f"{y:g}"))
+    ax.legend(frameon=True)
+    ax.grid(True, linestyle='--', alpha=0.4)
+
+    plt.tight_layout()
+    save_multiformat_figure(fig, os.path.join(out_dir, "plot_11_setup_delay_sensitivity"))
     plt.close(fig)
 
 
@@ -727,9 +863,11 @@ def main():
     plot_07_network_wire_traffic(df_micro, out_dir)
     plot_08_master_combined_grid(df_micro, df_macro, out_dir)
     plot_09_broker_acceleration_comparison(df_micro, out_dir)
+    plot_10_ablation_matrix_breakdown(df_micro, out_dir)
+    plot_11_setup_delay_sensitivity(df_micro, out_dir)
 
     print("=" * 80)
-    print(f"[✓] Successfully generated complete suite of 8 academic publication figures!")
+    print(f"[✓] Successfully generated complete suite of 11 academic publication figures!")
     print(f"    Ready for inclusion into LaTeX master's thesis ({out_dir}/*.pdf)")
     print("=" * 80)
 

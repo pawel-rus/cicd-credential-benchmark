@@ -92,7 +92,7 @@ def run_benchmark(args):
     # -----------------------------------------------------------------
     # STEP 2 (ECA MODE): Early Credential Acquisition Registration
     # -----------------------------------------------------------------
-    if strategy == "BROKER_ECA":
+    if "ECA" in strategy or strategy == "BROKER":
         print(f"[bench_broker_client] Phase 0: Registering early ACQUIRE with broker before setup/barrier...")
         try:
             acq_resp = send_uds_command(sock_path, {
@@ -104,6 +104,8 @@ def run_benchmark(args):
                 print(f"[bench_broker_client] Warning: Early ACQUIRE returned: {acq_resp}", file=sys.stderr)
         except Exception as e:
             print(f"[bench_broker_client] Early ACQUIRE Exception: {e}", file=sys.stderr)
+    else:
+        print(f"[bench_broker_client] On-Demand mode: Skipping early ACQUIRE (credentials requested synchronously at T_needed)")
 
     # Simulated worker initialization / dependency restore / build time
     if args.setup_delay > 0:
@@ -130,6 +132,7 @@ def run_benchmark(args):
         # STEP 3A: RETRIEVE CREDENTIALS FROM BROKER VIA UDS (/dev/shm)
         # -------------------------------------------------------------
         tracemalloc.start()
+        t_needed_epoch_ns = time.time_ns()
         t_auth_start = time.perf_counter_ns()
 
         retrieve_payload = {
@@ -137,16 +140,30 @@ def run_benchmark(args):
             "job_id": job_id,
             "jwt": jwt_token
         }
-        resp = send_uds_command(sock_path, retrieve_payload, timeout=20.0)
+        resp = send_uds_command(sock_path, retrieve_payload, timeout=30.0)
 
         t_auth_end = time.perf_counter_ns()
-        auth_time_ms = (t_auth_end - t_auth_start) / 1_000_000.0
+        t_wait_ms = (t_auth_end - t_auth_start) / 1_000_000.0
         _, peak_heap_bytes = tracemalloc.get_traced_memory()
         tracemalloc.stop()
         auth_heap_kb = round(peak_heap_bytes / 1024.0, 3)
 
         status = resp.get("status", "")
         creds = resp.get("credentials", {})
+        acq_ms = float(resp.get("acquisition_ms", resp.get("early_acq_ms", 0.0)))
+        ready_epoch_ns = int(resp.get("ready_epoch_ns", 0))
+
+        # Latency decomposition & ECA efficiency calculation
+        t_acquisition_ms = acq_ms
+        if ready_epoch_ns > 0 and ready_epoch_ns <= t_needed_epoch_ns:
+            # Credentials were ready before worker requested them
+            credential_age_ms = (t_needed_epoch_ns - ready_epoch_ns) / 1_000_000.0
+            t_delivery_ms = t_wait_ms
+        else:
+            # On-demand fetch or worker requested before background STS finished
+            credential_age_ms = 0.0
+            t_delivery_ms = max(0.001, t_wait_ms - t_acquisition_ms)
+
         access_key = creds.get("access_key", "")
         secret_key = creds.get("secret_key", "")
         session_token = creds.get("session_token", "")
@@ -173,7 +190,7 @@ def run_benchmark(args):
         cpu_sys_ms = (usage_end.ru_stime - usage_start.ru_stime) * 1000.0
         ram_peak_kb = usage_end.ru_maxrss
 
-        total_op_time_ms = auth_time_ms + target_res.latency_ms
+        total_op_time_ms = t_wait_ms + target_res.latency_ms
         total_bytes_sent = target_res.bytes_sent
         total_bytes_received = target_res.bytes_received
         final_error = auth_error or target_res.error_flag
@@ -191,9 +208,9 @@ def run_benchmark(args):
             pipeline_id=pipeline_id,
             job_id=job_id,
             iteration=iteration,
-            auth_login_ms=round(auth_time_ms, 4),
-            secret_gen_ms=0.0,
-            auth_time_ms=round(auth_time_ms, 4),
+            auth_login_ms=round(t_wait_ms, 4),
+            secret_gen_ms=round(t_acquisition_ms, 4),
+            auth_time_ms=round(t_wait_ms, 4),
             target_call_time_ms=round(target_res.latency_ms, 4),
             total_op_time_ms=round(total_op_time_ms, 4),
             cpu_user_ms=round(cpu_user_ms, 4),
@@ -208,6 +225,11 @@ def run_benchmark(args):
             total_http_requests=total_http_requests,
             is_cold_start=is_cold_start,
             error_flag=final_error,
+            t_acquisition_ms=round(t_acquisition_ms, 4),
+            t_delivery_ms=round(t_delivery_ms, 4),
+            t_wait_ms=round(t_wait_ms, 4),
+            credential_age_ms=round(credential_age_ms, 4),
+            setup_delay_s=round(args.setup_delay, 4),
         )
 
         save_micro_metric(csv_path, record)
@@ -224,7 +246,7 @@ def run_benchmark(args):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Micro-benchmark: Pipeline-Integrated Credential Broker Client")
-    parser.add_argument("--strategy", default="BROKER_ECA", choices=["BROKER_ECA", "BROKER_ON_DEMAND", "BROKER"])
+    parser.add_argument("--strategy", default="BROKER_ECA_TS", choices=["BROKER_ECA_TS", "BROKER_ECA", "BROKER_ON_DEMAND_TS", "BROKER_ON_DEMAND", "BROKER"])
     parser.add_argument("--test-run-id", default="manual_run")
     parser.add_argument("--scenario", default="baseline", choices=["baseline", "credential_lifecycle", "lifecycle", "high_freq", "thundering_herd", "real_world"])
     parser.add_argument("--concurrency", type=int, default=1)

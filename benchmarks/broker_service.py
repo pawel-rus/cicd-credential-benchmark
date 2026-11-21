@@ -29,6 +29,7 @@ from concurrent.futures import ThreadPoolExecutor
 class PipelineCredentialBroker:
     def __init__(self, pipeline_id: str, expected_jobs: int,
                  sts_endpoint: str, role_arn: str,
+                 strategy: str = "BROKER_ECA_TS",
                  max_concurrent_sts: int = 5,
                  timeout: float = 60.0, idle_timeout: float = 15.0,
                  socket_path: str = None):
@@ -36,6 +37,7 @@ class PipelineCredentialBroker:
         self.expected_jobs = expected_jobs
         self.sts_endpoint = sts_endpoint
         self.role_arn = role_arn
+        self.strategy = strategy.upper()
         self.max_concurrent_sts = max_concurrent_sts
         self.timeout = timeout
         self.idle_timeout = idle_timeout
@@ -51,13 +53,15 @@ class PipelineCredentialBroker:
         self.credentials_cache = {}      # job_id -> creds_dict
         self.pending_tasks = {}          # job_id -> asyncio.Task / Future
         self.early_acq_times = {}        # job_id -> early_acq_ms
+        self.ready_timestamps = {}       # job_id -> time.time_ns()
         self.delivered_jobs = set()       # set of job_ids that called RETRIEVE
         self.done_jobs = set()            # set of job_ids that called DONE
 
         self.shutdown_event = asyncio.Event()
         self.semaphore = None
         self.server = None
-        self.thread_pool = ThreadPoolExecutor(max_workers=max(max_concurrent_sts * 2, 8))
+        workers = max(max_concurrent_sts * 2, 8) if max_concurrent_sts > 0 else 64
+        self.thread_pool = ThreadPoolExecutor(max_workers=workers)
         self.start_time = 0.0
 
     def parse_sts_xml(self, xml_bytes: bytes) -> tuple[dict, bool]:
@@ -133,19 +137,26 @@ class PipelineCredentialBroker:
             return {}, (t1 - t0) / 1_000_000.0, True
 
     async def fetch_credentials_worker(self, job_id: str, jwt_token: str):
-        """Asynchronously executes STS exchange guarded by the traffic shaping semaphore."""
-        async with self.semaphore:
-            loop = asyncio.get_running_loop()
+        """Asynchronously executes STS exchange (guarded by semaphore if traffic shaping enabled)."""
+        loop = asyncio.get_running_loop()
+        if self.semaphore is not None:
+            async with self.semaphore:
+                creds, acq_ms, err = await loop.run_in_executor(
+                    self.thread_pool, self._sync_fetch_sts, jwt_token, job_id
+                )
+        else:
             creds, acq_ms, err = await loop.run_in_executor(
                 self.thread_pool, self._sync_fetch_sts, jwt_token, job_id
             )
-            self.early_acq_times[job_id] = acq_ms
-            if not err and creds:
-                self.credentials_cache[job_id] = creds
-                print(f"[broker] -> Pre-fetched credentials for job {job_id} in {acq_ms:.2f} ms")
-            else:
-                self.credentials_cache[job_id] = {"error": "STS exchange failed"}
-                print(f"[broker] [!] Failed to pre-fetch credentials for job {job_id}", file=sys.stderr)
+
+        self.early_acq_times[job_id] = acq_ms
+        self.ready_timestamps[job_id] = time.time_ns()
+        if not err and creds:
+            self.credentials_cache[job_id] = creds
+            print(f"[broker] -> Pre-fetched credentials for job {job_id} in {acq_ms:.2f} ms")
+        else:
+            self.credentials_cache[job_id] = {"error": "STS exchange failed"}
+            print(f"[broker] [!] Failed to pre-fetch credentials for job {job_id}", file=sys.stderr)
 
     async def handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
         """Handles incoming IPC requests over Unix Domain Socket."""
@@ -192,6 +203,7 @@ class PipelineCredentialBroker:
 
                     creds = self.credentials_cache.get(job_id, {})
                     acq_ms = self.early_acq_times.get(job_id, 0.0)
+                    ready_ns = self.ready_timestamps.get(job_id, time.time_ns())
 
                     if "error" in creds or not creds:
                         resp = {"status": "ERROR", "message": creds.get("error", "Unknown auth failure"), "job_id": job_id}
@@ -200,7 +212,9 @@ class PipelineCredentialBroker:
                             "status": "OK",
                             "job_id": job_id,
                             "credentials": creds,
-                            "early_acq_ms": round(acq_ms, 3)
+                            "early_acq_ms": round(acq_ms, 3),
+                            "acquisition_ms": round(acq_ms, 3),
+                            "ready_epoch_ns": ready_ns,
                         }
                         self.delivered_jobs.add(job_id)
 
@@ -258,7 +272,12 @@ class PipelineCredentialBroker:
 
     async def run(self):
         self.start_time = time.time()
-        self.semaphore = asyncio.Semaphore(self.max_concurrent_sts)
+        if self.max_concurrent_sts > 0:
+            self.semaphore = asyncio.Semaphore(self.max_concurrent_sts)
+            ts_info = f"Semaphore (<= {self.max_concurrent_sts} STS concurrent)"
+        else:
+            self.semaphore = None
+            ts_info = "Disabled (unlimited concurrent STS)"
 
         # Ensure old socket is removed
         if os.path.exists(self.socket_path):
@@ -277,10 +296,11 @@ class PipelineCredentialBroker:
 
         print(f"=======================================================================")
         print(f"[*] Pipeline-Integrated Credential Broker (PICB) Started")
+        print(f"    Strategy:           {self.strategy}")
         print(f"    Pipeline ID:        {self.pipeline_id}")
         print(f"    Expected Jobs:      {self.expected_jobs}")
         print(f"    Unix Socket:        {self.socket_path}")
-        print(f"    Traffic Shaping:    Semaphore (<= {self.max_concurrent_sts} STS concurrent)")
+        print(f"    Traffic Shaping:    {ts_info}")
         print(f"    Hard Timeout:       {self.timeout}s")
         print(f"=======================================================================")
 
@@ -301,27 +321,68 @@ class PipelineCredentialBroker:
             except OSError:
                 pass
 
-        print(f"[broker] Broker service exited cleanly. Total lifetime: {time.time() - self.start_time:.2f}s")
+        # Calculate and persist broker-side batch telemetry (Infrastructure & STS Perspective)
+        acq_times = list(self.early_acq_times.values())
+        avg_sts = round(sum(acq_times) / len(acq_times), 3) if acq_times else 0.0
+        max_sts = round(max(acq_times), 3) if acq_times else 0.0
+        min_sts = round(min(acq_times), 3) if acq_times else 0.0
+        total_lifetime = round(time.time() - self.start_time, 2)
+
+        print(f"[broker] =======================================================================")
+        print(f"[broker] STS Batch Telemetry (Infrastructure Perspective):")
+        print(f"[broker]   Strategy:                {self.strategy}")
+        print(f"[broker]   Jobs Handled:            {len(self.delivered_jobs)} / {self.expected_jobs}")
+        print(f"[broker]   Total STS Exchanges:     {len(acq_times)}")
+        print(f"[broker]   Avg Background STS Time: {avg_sts} ms")
+        print(f"[broker]   Min / Max STS Time:      {min_sts} ms / {max_sts} ms")
+        print(f"[broker]   Total Broker Lifetime:   {total_lifetime} s")
+        print(f"[broker] =======================================================================")
+
+        try:
+            results_dir = os.environ.get("RESULTS_DIR", "/results")
+            macro_dir = os.path.join(results_dir, "raw_macro")
+            os.makedirs(macro_dir, exist_ok=True)
+            batch_csv = os.path.join(macro_dir, f"broker_batch_{self.pipeline_id}.csv")
+            with open(batch_csv, "w", encoding="utf-8") as bf:
+                bf.write("pipeline_id,strategy,expected_jobs,sts_exchanges,avg_sts_ms,min_sts_ms,max_sts_ms,total_broker_lifetime_s\n")
+                bf.write(f"{self.pipeline_id},{self.strategy},{self.expected_jobs},{len(acq_times)},{avg_sts},{min_sts},{max_sts},{total_lifetime}\n")
+        except Exception as e:
+            print(f"[broker] Warning: Failed to write broker batch telemetry: {e}", file=sys.stderr)
+
+        print(f"[broker] Broker service exited cleanly. Total lifetime: {total_lifetime}s")
 
 def main():
     parser = argparse.ArgumentParser(description="Pipeline-Integrated Credential Broker Service")
+    parser.add_argument("--strategy", default=os.environ.get("AUTH_STRATEGY", "BROKER_ECA_TS"))
     parser.add_argument("--pipeline-id", default=os.environ.get("CI_PIPELINE_ID", "0"))
     parser.add_argument("--expected-jobs", type=int, default=int(os.environ.get("CONCURRENCY_LEVEL", "1")))
     parser.add_argument("--sts-endpoint", default=os.environ.get("STS_ENDPOINT", "http://minio:9000"))
     parser.add_argument("--role-arn", default=os.environ.get("MINIO_ROLE_ARN", "arn:minio:iam:::role/1mAsqpUGox8eewepDQ1dmtwpdY8"))
-    parser.add_argument("--max-concurrent-sts", type=int, default=5)
+    parser.add_argument("--max-concurrent-sts", type=int, default=None)
     parser.add_argument("--timeout", type=float, default=90.0)
     parser.add_argument("--idle-timeout", type=float, default=15.0)
     parser.add_argument("--socket-path", default=None)
 
     args = parser.parse_args()
 
+    # Determine traffic shaping limit
+    strat = args.strategy.upper()
+    if args.max_concurrent_sts is not None:
+        max_sts = args.max_concurrent_sts
+    else:
+        # Default policy: TS enabled (5) for _TS or default broker; disabled (0) for non-TS variants
+        if strat in ["BROKER_ECA", "BROKER_ON_DEMAND"]:
+            max_sts = 0
+        else:
+            max_sts = 5
+
     broker = PipelineCredentialBroker(
         pipeline_id=args.pipeline_id,
         expected_jobs=args.expected_jobs,
         sts_endpoint=args.sts_endpoint,
         role_arn=args.role_arn,
-        max_concurrent_sts=args.max_concurrent_sts,
+        strategy=strat,
+        max_concurrent_sts=max_sts,
         timeout=args.timeout,
         idle_timeout=args.idle_timeout,
         socket_path=args.socket_path,

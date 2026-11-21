@@ -38,7 +38,16 @@ PROJECT_ID = os.environ.get("GITLAB_PROJECT_ID", "1")
 GITLAB_API_TOKEN = os.environ.get("GITLAB_API_TOKEN", "")
 VAULT_TOKEN = os.environ.get("VAULT_TOKEN", "root")
 
-ALL_STRATEGIES = ["STATIC_BASELINE", "FEDERATED_OIDC", "VAULT_STATIC_KV", "VAULT_DYNAMIC_STS", "BROKER_ECA", "BROKER_ON_DEMAND"]
+ALL_STRATEGIES = [
+    "STATIC_BASELINE",
+    "FEDERATED_OIDC",
+    "VAULT_STATIC_KV",
+    "VAULT_DYNAMIC_STS",
+    "BROKER_ECA_TS",
+    "BROKER_ECA",
+    "BROKER_ON_DEMAND_TS",
+    "BROKER_ON_DEMAND",
+]
 
 # =====================================================================
 # GITLAB REST API CONTROLLER
@@ -51,7 +60,8 @@ class GitLabController:
 
     def trigger_pipeline(self, strategy: str, scenario: str, concurrency: int,
                          iterations: int, test_run_id: str, is_cold_start: bool = False,
-                         lifecycle_delay: float = 5.0, branch: str = "main", max_retries: int = 3) -> int:
+                         lifecycle_delay: float = 5.0, setup_delay: float = 0.0,
+                         branch: str = "main", max_retries: int = 3) -> int:
         url = f"{self.base_url}/api/v4/projects/{self.project_id}/pipeline"
         variables = [
             {"key": "AUTH_STRATEGY", "value": strategy},
@@ -59,6 +69,7 @@ class GitLabController:
             {"key": "CONCURRENCY_LEVEL", "value": str(concurrency)},
             {"key": "ITERATIONS", "value": str(iterations)},
             {"key": "LIFECYCLE_DELAY", "value": str(lifecycle_delay)},
+            {"key": "SETUP_DELAY", "value": str(setup_delay)},
             {"key": "TEST_RUN_ID", "value": test_run_id},
             {"key": "IS_COLD_START", "value": "true" if is_cold_start else "false"},
         ]
@@ -240,7 +251,8 @@ def save_macro_metric(file_path: str, record: dict):
 def run_experiment(gitlab: GitLabController, prom: PrometheusCollector,
                    strategy: str, scenario: str, concurrency: int,
                    iterations: int, results_dir: str, branch: str = "main",
-                   invalidate_cache: bool = True, lifecycle_delay: float = 5.0):
+                   invalidate_cache: bool = True, lifecycle_delay: float = 5.0,
+                   setup_delay: float = 0.0):
     timestamp_str = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
     strategy_slug_map = {
         "STATIC_BASELINE": "static",
@@ -252,17 +264,20 @@ def run_experiment(gitlab: GitLabController, prom: PrometheusCollector,
         "VAULT_DYNAMIC": "vault_dynamic",
         "VAULT_OIDC": "vault_dynamic",
         "VAULT_APPROLE": "vault_approle",
+        "BROKER_ECA_TS": "broker_eca_ts",
         "BROKER_ECA": "broker_eca",
+        "BROKER_ON_DEMAND_TS": "broker_on_demand_ts",
         "BROKER_ON_DEMAND": "broker_on_demand",
-        "BROKER": "broker_eca",
+        "BROKER": "broker_eca_ts",
     }
     strategy_slug = strategy_slug_map.get(strategy.upper(), strategy.lower())
     test_run_id = f"run_{strategy_slug}_{scenario}_c{concurrency}_{timestamp_str}"
 
     delay_str = f" | Delay: {lifecycle_delay}s" if scenario in ["credential_lifecycle", "lifecycle"] else ""
+    setup_str = f" | SetupDelay: {setup_delay}s" if setup_delay > 0 else ""
     print(f"\n=======================================================================")
     print(f"[*] Starting Experiment: {test_run_id}")
-    print(f"    Strategy: {strategy} | Scenario: {scenario} | Concurrency: {concurrency} | Iterations: {iterations}{delay_str}")
+    print(f"    Strategy: {strategy} | Scenario: {scenario} | Concurrency: {concurrency} | Iterations: {iterations}{delay_str}{setup_str}")
     print(f"=======================================================================")
 
     if invalidate_cache and scenario in ["baseline", "credential_lifecycle", "lifecycle", "high_freq"]:
@@ -278,6 +293,7 @@ def run_experiment(gitlab: GitLabController, prom: PrometheusCollector,
             test_run_id=test_run_id,
             is_cold_start=invalidate_cache,
             lifecycle_delay=lifecycle_delay,
+            setup_delay=setup_delay,
             branch=branch,
         )
         print(f"    -> Pipeline #{pipeline_id} dispatched. Awaiting completion...")
@@ -309,6 +325,7 @@ def run_experiment(gitlab: GitLabController, prom: PrometheusCollector,
         "strategy": strategy,
         "scenario": scenario,
         "concurrency_level": concurrency,
+        "setup_delay_s": setup_delay,
         "total_pipeline_duration_s": duration_s,
         "runner_cpu_avg_pct": runner_cpu_avg,
         "runner_cpu_max_pct": runner_cpu_max,
@@ -337,6 +354,7 @@ def main():
     parser.add_argument("--strategy", default="all", choices=ALL_STRATEGIES + ["all", "VAULT_APPROLE", "VAULT_OIDC", "VAULT_DYNAMIC", "VAULT_KV", "VAULT_STATIC", "BROKER"])
     parser.add_argument("--concurrencies", nargs="+", type=int, default=[10, 25, 50], help="Concurrency levels for thundering herd")
     parser.add_argument("--lifecycle-delay", type=float, default=5.0, help="Delay in seconds between phases in lifecycle scenario")
+    parser.add_argument("--setup-delay", type=float, default=0.0, help="Simulated worker setup delay in seconds for ECA")
     parser.add_argument("--gitlab-url", default=GITLAB_URL)
     parser.add_argument("--prometheus-url", default=PROMETHEUS_URL)
     parser.add_argument("--project-id", default=PROJECT_ID)
@@ -362,7 +380,7 @@ def main():
                 if args.runs > 1:
                     print(f"\n>>> [Batch Progress] Repeat {run_idx}/{args.runs} for {strat} (baseline) <<<")
                 # Only invalidate cache on the first run of the strategy (Cold Start), subsequent runs measure Steady State
-                run_experiment(gitlab, prom, strategy=strat, scenario="baseline", concurrency=1, iterations=1, results_dir=args.results_dir, branch=args.branch, invalidate_cache=(run_idx == 1))
+                run_experiment(gitlab, prom, strategy=strat, scenario="baseline", concurrency=1, iterations=1, results_dir=args.results_dir, branch=args.branch, invalidate_cache=(run_idx == 1), setup_delay=args.setup_delay)
                 if args.cooldown > 0:
                     time.sleep(args.cooldown)
 
@@ -372,7 +390,7 @@ def main():
             for run_idx in range(1, args.runs + 1):
                 if args.runs > 1:
                     print(f"\n>>> [Batch Progress] Repeat {run_idx}/{args.runs} for {strat} ({scen_name}) <<<")
-                run_experiment(gitlab, prom, strategy=strat, scenario=scen_name, concurrency=1, iterations=2, results_dir=args.results_dir, branch=args.branch, invalidate_cache=(run_idx == 1), lifecycle_delay=args.lifecycle_delay)
+                run_experiment(gitlab, prom, strategy=strat, scenario=scen_name, concurrency=1, iterations=2, results_dir=args.results_dir, branch=args.branch, invalidate_cache=(run_idx == 1), lifecycle_delay=args.lifecycle_delay, setup_delay=args.setup_delay)
                 if args.cooldown > 0:
                     time.sleep(args.cooldown)
 
@@ -382,7 +400,7 @@ def main():
                 for run_idx in range(1, args.runs + 1):
                     if args.runs > 1:
                         print(f"\n>>> [Batch Progress] Repeat {run_idx}/{args.runs} for {strat} (thundering_herd, c={conc}) <<<")
-                    run_experiment(gitlab, prom, strategy=strat, scenario="thundering_herd", concurrency=conc, iterations=1, results_dir=args.results_dir, branch=args.branch, invalidate_cache=(run_idx == 1))
+                    run_experiment(gitlab, prom, strategy=strat, scenario="thundering_herd", concurrency=conc, iterations=1, results_dir=args.results_dir, branch=args.branch, invalidate_cache=(run_idx == 1), setup_delay=args.setup_delay)
                     if args.cooldown > 0:
                         time.sleep(args.cooldown)
 

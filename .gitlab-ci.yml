@@ -8,8 +8,11 @@ variables:
       - "VAULT_DYNAMIC_STS"
       - "VAULT_APPROLE"
       - "VAULT_OIDC"
+      - "BROKER_ECA_TS"
       - "BROKER_ECA"
+      - "BROKER_ON_DEMAND_TS"
       - "BROKER_ON_DEMAND"
+      - "BROKER"
     description: "Authentication strategy selection for current benchmark run"
   SCENARIO:
     value: "baseline"
@@ -32,6 +35,9 @@ variables:
   LIFECYCLE_DELAY:
     value: "5"
     description: "Delay in seconds between initial acquisition and secondary lifecycle operation (credential_lifecycle)"
+  SETUP_DELAY:
+    value: "0"
+    description: "Simulated worker initialization / dependency restore delay in seconds for ECA evaluation"
 
 stages:
   - execute-benchmarks
@@ -86,7 +92,7 @@ run-vault-dynamic:
 run-broker:
   stage: execute-benchmarks
   rules:
-    - if: '$AUTH_STRATEGY == "BROKER_ECA" || $AUTH_STRATEGY == "BROKER_ON_DEMAND" || $AUTH_STRATEGY == "BROKER"'
+    - if: '$AUTH_STRATEGY == "BROKER_ECA_TS" || $AUTH_STRATEGY == "BROKER_ECA" || $AUTH_STRATEGY == "BROKER_ON_DEMAND_TS" || $AUTH_STRATEGY == "BROKER_ON_DEMAND" || $AUTH_STRATEGY == "BROKER"'
   trigger:
     include: pipelines/auth-broker.yml
     strategy: depend

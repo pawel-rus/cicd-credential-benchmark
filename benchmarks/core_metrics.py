@@ -72,6 +72,12 @@ class MicroMetricRecord:
     total_http_requests: int
     is_cold_start: bool
     error_flag: bool
+    # --- Rigorous ECA & Latency Decomposition Fields ---
+    t_acquisition_ms: float = 0.0
+    t_delivery_ms: float = 0.0
+    t_wait_ms: float = 0.0
+    credential_age_ms: float = 0.0
+    setup_delay_s: float = 0.0
 
 # =====================================================================
 # THUNDERING HERD SYNCHRONIZATION BARRIER (/dev/shm)
@@ -327,8 +333,10 @@ def resolve_metric_filepath(results_base_dir: str, scenario: str, strategy: str,
         "VAULT_OIDC": "vault_dynamic",
         "VAULT_APPROLE": "vault_approle",
         "BROKER_ECA": "broker_eca",
+        "BROKER_ECA_TS": "broker_eca_ts",
         "BROKER_ON_DEMAND": "broker_on_demand",
-        "BROKER": "broker_eca",
+        "BROKER_ON_DEMAND_TS": "broker_on_demand_ts",
+        "BROKER": "broker_eca_ts",
     }
     strategy_dir = strategy_slug_map.get(strategy.upper(), strategy.lower())
 

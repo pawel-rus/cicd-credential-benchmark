@@ -104,6 +104,10 @@ def print_micro_summary(master_micro_file: str):
         "auth_sum": 0.0,
         "target_sum": 0.0,
         "total_sum": 0.0,
+        "t_wait_sum": 0.0,
+        "t_acq_sum": 0.0,
+        "t_deliv_sum": 0.0,
+        "cred_age_sum": 0.0,
         "errors": 0,
     })
 
@@ -114,27 +118,32 @@ def print_micro_summary(master_micro_file: str):
             s = stats[key]
             s["count"] += 1
             try:
+                auth_val = float(r.get("auth_time_ms", 0.0) or 0.0)
                 s["auth_login_sum"] += float(r.get("auth_login_ms", 0.0) or 0.0)
                 s["secret_gen_sum"] += float(r.get("secret_gen_ms", 0.0) or 0.0)
-                s["auth_sum"] += float(r.get("auth_time_ms", 0.0) or 0.0)
+                s["auth_sum"] += auth_val
                 s["target_sum"] += float(r.get("target_call_time_ms", 0.0) or 0.0)
                 s["total_sum"] += float(r.get("total_op_time_ms", 0.0) or 0.0)
+                s["t_wait_sum"] += float(r.get("t_wait_ms", 0.0) or auth_val)
+                s["t_acq_sum"] += float(r.get("t_acquisition_ms", 0.0) or r.get("secret_gen_ms", 0.0) or 0.0)
+                s["t_deliv_sum"] += float(r.get("t_delivery_ms", 0.0) or 0.0)
+                s["cred_age_sum"] += float(r.get("credential_age_ms", 0.0) or 0.0)
                 if r.get("error_flag", "").lower() in ["true", "1"]:
                     s["errors"] += 1
             except (ValueError, TypeError):
                 pass
 
-    print("\n" + "=" * 115)
-    print(f"{'Strategy':<16} | {'Scenario':<16} | {'Conc':<5} | {'Samples':<8} | {'Login (ms)':<11} | {'Gen (ms)':<10} | {'Auth (ms)':<11} | {'S3 Target':<11} | {'Errors':<6}")
-    print("=" * 115)
+    print("\n" + "=" * 125)
+    print(f"{'Strategy':<20} | {'Scenario':<16} | {'Conc':<5} | {'Samples':<8} | {'T_wait (ms)':<12} | {'T_acq (ms)':<11} | {'T_deliv (ms)':<12} | {'Cred Age (ms)':<13} | {'Errors':<6}")
+    print("=" * 125)
     for (strat, scen, conc), d in sorted(stats.items()):
         cnt = d["count"]
-        avg_login = round(d["auth_login_sum"] / cnt, 3) if cnt > 0 else 0.0
-        avg_gen = round(d["secret_gen_sum"] / cnt, 3) if cnt > 0 else 0.0
-        avg_auth = round(d["auth_sum"] / cnt, 3) if cnt > 0 else 0.0
-        avg_target = round(d["target_sum"] / cnt, 3) if cnt > 0 else 0.0
-        print(f"{strat:<16} | {scen:<16} | {conc:<5} | {cnt:<8} | {avg_login:<11} | {avg_gen:<10} | {avg_auth:<11} | {avg_target:<11} | {d['errors']:<6}")
-    print("=" * 115 + "\n")
+        avg_wait = round(d["t_wait_sum"] / cnt, 3) if cnt > 0 else 0.0
+        avg_acq = round(d["t_acq_sum"] / cnt, 3) if cnt > 0 else 0.0
+        avg_deliv = round(d["t_deliv_sum"] / cnt, 3) if cnt > 0 else 0.0
+        avg_age = round(d["cred_age_sum"] / cnt, 3) if cnt > 0 else 0.0
+        print(f"{strat:<20} | {scen:<16} | {conc:<5} | {cnt:<8} | {avg_wait:<12} | {avg_acq:<11} | {avg_deliv:<12} | {avg_age:<13} | {d['errors']:<6}")
+    print("=" * 125 + "\n")
 
 def print_lifecycle_breakdown(master_micro_file: str):
     """

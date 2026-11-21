@@ -186,6 +186,11 @@ def run_benchmark(args):
             total_http_requests=total_http_requests,
             is_cold_start=is_cold_start,
             error_flag=final_error,
+            t_acquisition_ms=round(auth_time_ms, 4),
+            t_delivery_ms=0.0,
+            t_wait_ms=round(auth_time_ms, 4),
+            credential_age_ms=0.0,
+            setup_delay_s=0.0,
         )
 
         save_micro_metric(csv_path, record)
