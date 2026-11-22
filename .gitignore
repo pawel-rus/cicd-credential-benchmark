@@ -14,3 +14,4 @@ venv/
 docs/
 minio/
 gitlab-runner/config/config.toml
+results_archive_local/

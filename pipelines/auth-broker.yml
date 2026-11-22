@@ -23,7 +23,7 @@ broker-service-baseline:
     - if: '$SCENARIO == "baseline" || $SCENARIO == null || $SCENARIO == ""'
   needs: []
   script:
-    - 'python3 "$BENCH_DIR/broker_service.py" --strategy "${AUTH_STRATEGY:-BROKER_ECA_TS}" --pipeline-id "$CI_PIPELINE_ID" --expected-jobs 1 --timeout 30'
+    - 'python3 "$BENCH_DIR/broker_service.py" --strategy "${AUTH_STRATEGY:-BROKER_ECA_TS}" --pipeline-id "$CI_PIPELINE_ID" --project-id "$CI_PROJECT_ID" --expected-jobs 1 --timeout 30'
 
 broker-workload-baseline:
   extends: .broker-base
@@ -42,7 +42,7 @@ broker-service-lifecycle:
     - if: '$SCENARIO == "credential_lifecycle" || $SCENARIO == "lifecycle" || $SCENARIO == "high_freq"'
   needs: []
   script:
-    - 'python3 "$BENCH_DIR/broker_service.py" --strategy "${AUTH_STRATEGY:-BROKER_ECA_TS}" --pipeline-id "$CI_PIPELINE_ID" --expected-jobs 1 --timeout 45'
+    - 'python3 "$BENCH_DIR/broker_service.py" --strategy "${AUTH_STRATEGY:-BROKER_ECA_TS}" --pipeline-id "$CI_PIPELINE_ID" --project-id "$CI_PROJECT_ID" --expected-jobs 1 --timeout 45'
 
 broker-workload-lifecycle:
   extends: .broker-base
@@ -61,7 +61,7 @@ broker-service-th-5:
     - if: '$SCENARIO == "thundering_herd" && $CONCURRENCY_LEVEL == "5"'
   needs: []
   script:
-    - 'python3 "$BENCH_DIR/broker_service.py" --strategy "${AUTH_STRATEGY:-BROKER_ECA_TS}" --pipeline-id "$CI_PIPELINE_ID" --expected-jobs 5 --timeout 60'
+    - 'python3 "$BENCH_DIR/broker_service.py" --strategy "${AUTH_STRATEGY:-BROKER_ECA_TS}" --pipeline-id "$CI_PIPELINE_ID" --project-id "$CI_PROJECT_ID" --expected-jobs 5 --timeout 60'
 
 broker-workload-th-5:
   extends: .broker-base
@@ -78,7 +78,7 @@ broker-service-th-10:
     - if: '$SCENARIO == "thundering_herd" && $CONCURRENCY_LEVEL == "10"'
   needs: []
   script:
-    - 'python3 "$BENCH_DIR/broker_service.py" --strategy "${AUTH_STRATEGY:-BROKER_ECA_TS}" --pipeline-id "$CI_PIPELINE_ID" --expected-jobs 10 --timeout 60'
+    - 'python3 "$BENCH_DIR/broker_service.py" --strategy "${AUTH_STRATEGY:-BROKER_ECA_TS}" --pipeline-id "$CI_PIPELINE_ID" --project-id "$CI_PROJECT_ID" --expected-jobs 10 --timeout 60'
 
 broker-workload-th-10:
   extends: .broker-base
@@ -95,7 +95,7 @@ broker-service-th-20:
     - if: '$SCENARIO == "thundering_herd" && $CONCURRENCY_LEVEL == "20"'
   needs: []
   script:
-    - 'python3 "$BENCH_DIR/broker_service.py" --strategy "${AUTH_STRATEGY:-BROKER_ECA_TS}" --pipeline-id "$CI_PIPELINE_ID" --expected-jobs 20 --timeout 75'
+    - 'python3 "$BENCH_DIR/broker_service.py" --strategy "${AUTH_STRATEGY:-BROKER_ECA_TS}" --pipeline-id "$CI_PIPELINE_ID" --project-id "$CI_PROJECT_ID" --expected-jobs 20 --timeout 75'
 
 broker-workload-th-20:
   extends: .broker-base
@@ -112,7 +112,7 @@ broker-service-th-25:
     - if: '$SCENARIO == "thundering_herd" && $CONCURRENCY_LEVEL == "25"'
   needs: []
   script:
-    - 'python3 "$BENCH_DIR/broker_service.py" --strategy "${AUTH_STRATEGY:-BROKER_ECA_TS}" --pipeline-id "$CI_PIPELINE_ID" --expected-jobs 25 --timeout 75'
+    - 'python3 "$BENCH_DIR/broker_service.py" --strategy "${AUTH_STRATEGY:-BROKER_ECA_TS}" --pipeline-id "$CI_PIPELINE_ID" --project-id "$CI_PROJECT_ID" --expected-jobs 25 --timeout 75'
 
 broker-workload-th-25:
   extends: .broker-base
@@ -129,7 +129,7 @@ broker-service-th-40:
     - if: '$SCENARIO == "thundering_herd" && $CONCURRENCY_LEVEL == "40"'
   needs: []
   script:
-    - 'python3 "$BENCH_DIR/broker_service.py" --strategy "${AUTH_STRATEGY:-BROKER_ECA_TS}" --pipeline-id "$CI_PIPELINE_ID" --expected-jobs 40 --timeout 90'
+    - 'python3 "$BENCH_DIR/broker_service.py" --strategy "${AUTH_STRATEGY:-BROKER_ECA_TS}" --pipeline-id "$CI_PIPELINE_ID" --project-id "$CI_PROJECT_ID" --expected-jobs 40 --timeout 90'
 
 broker-workload-th-40:
   extends: .broker-base
@@ -146,7 +146,7 @@ broker-service-th-50:
     - if: '$SCENARIO == "thundering_herd" && $CONCURRENCY_LEVEL == "50"'
   needs: []
   script:
-    - 'python3 "$BENCH_DIR/broker_service.py" --strategy "${AUTH_STRATEGY:-BROKER_ECA_TS}" --pipeline-id "$CI_PIPELINE_ID" --expected-jobs 50 --timeout 100'
+    - 'python3 "$BENCH_DIR/broker_service.py" --strategy "${AUTH_STRATEGY:-BROKER_ECA_TS}" --pipeline-id "$CI_PIPELINE_ID" --project-id "$CI_PROJECT_ID" --expected-jobs 50 --timeout 100'
 
 broker-workload-th-50:
   extends: .broker-base

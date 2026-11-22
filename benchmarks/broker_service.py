@@ -22,6 +22,10 @@ import asyncio
 import argparse
 import urllib.parse
 import urllib.request
+try:
+    import jwt
+except ImportError:
+    jwt = None
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from concurrent.futures import ThreadPoolExecutor
@@ -32,8 +36,14 @@ class PipelineCredentialBroker:
                  strategy: str = "BROKER_ECA_TS",
                  max_concurrent_sts: int = 5,
                  timeout: float = 60.0, idle_timeout: float = 15.0,
-                 socket_path: str = None):
-        self.pipeline_id = pipeline_id
+                 socket_path: str = None,
+                 jwks_url: str = None,
+                 trusted_public_keys: dict = None,
+                 expected_issuer: str = None,
+                 expected_audience: str = "minio-client",
+                 expected_project_id: str = None,
+                 enforce_pipeline_affinity: bool = True):
+        self.pipeline_id = str(pipeline_id)
         self.expected_jobs = expected_jobs
         self.sts_endpoint = sts_endpoint
         self.role_arn = role_arn
@@ -41,7 +51,19 @@ class PipelineCredentialBroker:
         self.max_concurrent_sts = max_concurrent_sts
         self.timeout = timeout
         self.idle_timeout = idle_timeout
-
+        self.jwks_url = jwks_url or os.environ.get("GITLAB_JWKS_URL", "http://gitlab:80/oauth/discovery/keys")
+        self.trusted_public_keys = trusted_public_keys or {}  # kid -> key (PEM or RSA public key object)
+        self.expected_issuer = expected_issuer or os.environ.get("GITLAB_ISSUER", "http://gitlab")
+        self.expected_audience = expected_audience or os.environ.get("GITLAB_AUDIENCE", "minio-client")
+        self.expected_project_id = str(expected_project_id) if expected_project_id else os.environ.get("CI_PROJECT_ID", None)
+        self.enforce_pipeline_affinity = enforce_pipeline_affinity
+        
+        self.jwk_client = None
+        if jwt is not None and hasattr(jwt, "PyJWKClient") and self.jwks_url:
+            try:
+                self.jwk_client = jwt.PyJWKClient(self.jwks_url, cache_keys=True, max_cached_keys=16)
+            except Exception as e:
+                print(f"[broker] Warning: Failed to init PyJWKClient for {self.jwks_url}: {e}", file=sys.stderr)
         # Socket path resolution: prioritize /dev/shm, fallback to /tmp
         if socket_path:
             self.socket_path = socket_path
@@ -186,6 +208,135 @@ class PipelineCredentialBroker:
             self.credentials_cache[job_id] = {"error": "STS exchange failed"}
             print(f"[broker] [!] Failed to acquire credentials for job {job_id}", file=sys.stderr)
 
+
+    def verify_and_authorize_token(self, jwt_token: str, claimed_job_id: str = None) -> tuple[str, bool, str, float]:
+        """
+        Cryptographically validates caller identity via RS256 signature verification and authorizes cache access.
+        Returns: (authenticated_job_id, is_authorized, error_message, latency_ms)
+        """
+        t0 = time.perf_counter_ns()
+        if not jwt_token:
+            elapsed = (time.perf_counter_ns() - t0) / 1_000_000.0
+            return "", False, "AuthenticationFailed: Missing JWT token", elapsed
+
+        if jwt is None:
+            elapsed = (time.perf_counter_ns() - t0) / 1_000_000.0
+            return "", False, "AuthenticationFailed: PyJWT library is not installed", elapsed
+
+        try:
+            # Step 1: Inspect header to enforce strict RS256 algorithm and extract kid
+            try:
+                unverified_header = jwt.get_unverified_header(jwt_token)
+            except Exception as e:
+                elapsed = (time.perf_counter_ns() - t0) / 1_000_000.0
+                return "", False, f"AuthenticationFailed: Malformed JWT header: {e}", elapsed
+
+            alg = unverified_header.get("alg")
+            if alg != "RS256":
+                elapsed = (time.perf_counter_ns() - t0) / 1_000_000.0
+                return "", False, f"AuthenticationFailed: Insecure or unsupported algorithm: {alg} (strictly RS256 required)", elapsed
+
+            kid = unverified_header.get("kid")
+
+            # Step 2: Resolve signing key (from trusted_public_keys dict or cached JWKS client)
+            signing_key = None
+            if kid and kid in self.trusted_public_keys:
+                signing_key = self.trusted_public_keys[kid]
+            elif "__default__" in self.trusted_public_keys:
+                signing_key = self.trusted_public_keys["__default__"]
+            elif self.jwk_client is not None:
+                try:
+                    jwk_obj = self.jwk_client.get_signing_key_from_jwt(jwt_token)
+                    signing_key = jwk_obj.key
+                except Exception as e:
+                    elapsed = (time.perf_counter_ns() - t0) / 1_000_000.0
+                    return "", False, f"AuthenticationFailed: Key retrieval failed for kid '{kid}': {e}", elapsed
+
+            if signing_key is None:
+                elapsed = (time.perf_counter_ns() - t0) / 1_000_000.0
+                return "", False, f"AuthenticationFailed: Untrusted token (no matching public key found for kid '{kid}')", elapsed
+
+            # Step 3: Full cryptographic RS256 signature verification and claims validation
+            decode_options = {
+                "verify_signature": True,
+                "require": ["exp", "iat"],
+                "verify_exp": True,
+                "verify_nbf": True,
+                "verify_iat": True,
+            }
+            # Strictly require issuer and audience if configured
+            if self.expected_audience:
+                decode_options["require"].append("aud")
+                decode_options["verify_aud"] = True
+            if self.expected_issuer:
+                decode_options["require"].append("iss")
+                decode_options["verify_iss"] = True
+
+            decoded = jwt.decode(
+                jwt_token,
+                key=signing_key,
+                algorithms=["RS256"],
+                audience=self.expected_audience if self.expected_audience else None,
+                issuer=self.expected_issuer if self.expected_issuer else None,
+                options=decode_options
+            )
+
+            # Step 4: Extract and validate authentic job identity from verified claims
+            auth_job_id = str(decoded.get("job_id") or "")
+            if not auth_job_id:
+                elapsed = (time.perf_counter_ns() - t0) / 1_000_000.0
+                return "", False, "AuthenticationFailed: Token missing required 'job_id' claim", elapsed
+            if not auth_job_id.isdigit():
+                elapsed = (time.perf_counter_ns() - t0) / 1_000_000.0
+                return "", False, f"AuthenticationFailed: Invalid 'job_id' format in token: {auth_job_id}", elapsed
+
+            # Step 5: Verify project_id claim strictly when expected_project_id is configured
+            if self.expected_project_id:
+                token_project = str(decoded.get("project_id") or "")
+                if not token_project:
+                    elapsed = (time.perf_counter_ns() - t0) / 1_000_000.0
+                    return "", False, "AuthenticationFailed: Token missing required 'project_id' claim", elapsed
+                if token_project != str(self.expected_project_id):
+                    elapsed = (time.perf_counter_ns() - t0) / 1_000_000.0
+                    return "", False, f"AccessDenied: Token project_id ({token_project}) does not match expected project ({self.expected_project_id})", elapsed
+
+            # Step 6: Verify pipeline affinity strictly
+            if self.enforce_pipeline_affinity:
+                token_pipe = str(decoded.get("pipeline_id") or "")
+                if not token_pipe:
+                    elapsed = (time.perf_counter_ns() - t0) / 1_000_000.0
+                    return "", False, "AuthenticationFailed: Token missing required 'pipeline_id' claim", elapsed
+                if token_pipe != str(self.pipeline_id):
+                    elapsed = (time.perf_counter_ns() - t0) / 1_000_000.0
+                    return "", False, f"AccessDenied: Token pipeline_id ({token_pipe}) does not match broker pipeline ({self.pipeline_id})", elapsed
+
+            # Step 7: AUTHORIZATION CHECK: Prevent caller from asking for another job's credentials
+            if claimed_job_id and str(claimed_job_id) != auth_job_id:
+                elapsed = (time.perf_counter_ns() - t0) / 1_000_000.0
+                return "", False, f"AccessDenied: Claimed job_id ({claimed_job_id}) does not match authenticated token job_id ({auth_job_id})", elapsed
+
+            elapsed = (time.perf_counter_ns() - t0) / 1_000_000.0
+            return auth_job_id, True, "", elapsed
+
+        except jwt.exceptions.MissingRequiredClaimError as e:
+            elapsed = (time.perf_counter_ns() - t0) / 1_000_000.0
+            return "", False, f"AuthenticationFailed: Missing required claim: {str(e)}", elapsed
+        except jwt.exceptions.ExpiredSignatureError:
+            elapsed = (time.perf_counter_ns() - t0) / 1_000_000.0
+            return "", False, "AuthenticationFailed: Token has expired", elapsed
+        except jwt.exceptions.InvalidSignatureError:
+            elapsed = (time.perf_counter_ns() - t0) / 1_000_000.0
+            return "", False, "AuthenticationFailed: Cryptographic signature verification failed (forged or wrong key)", elapsed
+        except jwt.exceptions.InvalidIssuerError:
+            elapsed = (time.perf_counter_ns() - t0) / 1_000_000.0
+            return "", False, "AuthenticationFailed: Invalid token issuer (iss mismatch)", elapsed
+        except jwt.exceptions.InvalidAudienceError:
+            elapsed = (time.perf_counter_ns() - t0) / 1_000_000.0
+            return "", False, "AuthenticationFailed: Invalid token audience (aud mismatch)", elapsed
+        except Exception as e:
+            elapsed = (time.perf_counter_ns() - t0) / 1_000_000.0
+            return "", False, f"AuthenticationFailed: {type(e).__name__}: {str(e)}", elapsed
+
     async def handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter):
         """Handles incoming IPC requests over Unix Domain Socket."""
         try:
@@ -220,16 +371,26 @@ class PipelineCredentialBroker:
 
                 elif cmd == "RETRIEVE":
                     jwt_token = msg.get("jwt", "")
+                    auth_job_id, is_auth, err_msg, t_auth_ms = self.verify_and_authorize_token(jwt_token, job_id)
+                    if not is_auth:
+                        print(f"[broker] [SECURITY ALERT] Unauthorized RETRIEVE blocked: {err_msg}", file=sys.stderr)
+                        writer.write(json.dumps({"status": "FORBIDDEN", "message": err_msg, "job_id": job_id}).encode("utf-8") + b"\n")
+                        await writer.drain()
+                        continue
+
+                    # Bound strictly to authenticated identity, never unauthenticated claimed job_id
+                    effective_job_id = auth_job_id
+
                     # If job did not call ACQUIRE beforehand (on-demand mode), trigger fetch now
-                    if job_id not in self.credentials_cache:
-                        if job_id not in self.pending_tasks:
-                            task = asyncio.create_task(self.fetch_credentials_worker(job_id, jwt_token))
-                            self.pending_tasks[job_id] = task
+                    if effective_job_id not in self.credentials_cache:
+                        if effective_job_id not in self.pending_tasks:
+                            task = asyncio.create_task(self.fetch_credentials_worker(effective_job_id, jwt_token))
+                            self.pending_tasks[effective_job_id] = task
 
                         # Wait for pending task to finish
-                        await self.pending_tasks[job_id]
+                        await self.pending_tasks[effective_job_id]
 
-                    creds = self.credentials_cache.get(job_id, {})
+                    creds = self.credentials_cache.get(effective_job_id, {})
                     acq_ms = self.early_acq_times.get(job_id, 0.0)
                     q_wait_ms = self.queue_wait_times.get(job_id, 0.0)
                     ready_mono = self.ready_mono_ns.get(job_id, time.monotonic_ns())
@@ -391,6 +552,7 @@ def main():
     parser = argparse.ArgumentParser(description="Pipeline-Integrated Credential Broker Service")
     parser.add_argument("--strategy", default=os.environ.get("AUTH_STRATEGY", "BROKER_ECA_TS"))
     parser.add_argument("--pipeline-id", default=os.environ.get("CI_PIPELINE_ID", "0"))
+    parser.add_argument("--project-id", default=os.environ.get("CI_PROJECT_ID", None))
     parser.add_argument("--expected-jobs", type=int, default=int(os.environ.get("CONCURRENCY_LEVEL", "1")))
     parser.add_argument("--sts-endpoint", default=os.environ.get("STS_ENDPOINT", "http://minio:9000"))
     parser.add_argument("--role-arn", default=os.environ.get("MINIO_ROLE_ARN", "arn:minio:iam:::role/1mAsqpUGox8eewepDQ1dmtwpdY8"))
@@ -398,8 +560,14 @@ def main():
     parser.add_argument("--timeout", type=float, default=90.0)
     parser.add_argument("--idle-timeout", type=float, default=15.0)
     parser.add_argument("--socket-path", default=None)
+    parser.add_argument("--test-mode", action="store_true", help="Allow unconstrained mock IDs for testing")
 
     args = parser.parse_args()
+
+    # Production startup check: prevent accidental insecure execution with unconstrained IDs
+    if not args.test_mode and (not args.pipeline_id or str(args.pipeline_id) == "0"):
+        print("[broker] FATAL CONFIG ERROR: Production security mode requires valid non-zero --pipeline-id (CI_PIPELINE_ID). Use --test-mode for unconstrained testing.", file=sys.stderr)
+        sys.exit(1)
 
     # Determine traffic shaping limit
     strat = args.strategy.upper()
@@ -422,6 +590,7 @@ def main():
         timeout=args.timeout,
         idle_timeout=args.idle_timeout,
         socket_path=args.socket_path,
+        expected_project_id=args.project_id,
     )
 
     loop = asyncio.new_event_loop()

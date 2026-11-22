@@ -131,6 +131,7 @@ def run_benchmark(args):
         # -------------------------------------------------------------
         # STEP 3A: RETRIEVE CREDENTIALS FROM BROKER VIA UDS (/dev/shm)
         # -------------------------------------------------------------
+        queue_wait_ms = 0.0
         tracemalloc.start()
         t_needed_mono_ns = time.monotonic_ns()
         t_auth_start = time.perf_counter_ns()
@@ -241,6 +242,7 @@ def run_benchmark(args):
             is_cold_start=is_cold_start,
             error_flag=final_error,
             t_acquisition_ms=round(t_acquisition_ms, 4),
+            t_semaphore_wait_ms=round(queue_wait_ms, 4),
             t_delivery_ms=round(t_delivery_ms, 4),
             t_broker_processing_ms=round(t_broker_processing_ms, 4),
             t_wait_ms=round(t_wait_ms, 4),
