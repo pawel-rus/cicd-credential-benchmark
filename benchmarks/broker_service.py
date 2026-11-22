@@ -380,8 +380,15 @@ class PipelineCredentialBroker:
 
                     # Bound strictly to authenticated identity, never unauthenticated claimed job_id
                     effective_job_id = auth_job_id
+                    force_refresh = bool(msg.get("renew", False) or msg.get("force_refresh", False))
 
-                    # If job did not call ACQUIRE beforehand (on-demand mode), trigger fetch now
+                    if force_refresh:
+                        # Invalidate existing cache entry to force fresh STS exchange with MinIO
+                        self.credentials_cache.pop(effective_job_id, None)
+                        self.pending_tasks.pop(effective_job_id, None)
+                        print(f"[broker] Renewal requested for job {effective_job_id}. Triggering fresh STS exchange with MinIO.")
+
+                    # If job did not call ACQUIRE beforehand (on-demand mode) or renewal forced, trigger fetch now
                     if effective_job_id not in self.credentials_cache:
                         if effective_job_id not in self.pending_tasks:
                             task = asyncio.create_task(self.fetch_credentials_worker(effective_job_id, jwt_token))

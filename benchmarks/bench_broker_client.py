@@ -136,10 +136,12 @@ def run_benchmark(args):
         t_needed_mono_ns = time.monotonic_ns()
         t_auth_start = time.perf_counter_ns()
 
+        is_renewal = (iteration > 1 and args.scenario in ["credential_lifecycle", "lifecycle", "high_freq"])
         retrieve_payload = {
             "cmd": "RETRIEVE",
             "job_id": job_id,
-            "jwt": jwt_token
+            "jwt": jwt_token,
+            "renew": is_renewal,
         }
         resp = send_uds_command(sock_path, retrieve_payload, timeout=30.0)
 
