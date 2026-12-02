@@ -4,7 +4,7 @@
 # =====================================================================
 services:
   gitlab:
-    image: gitlab/gitlab-ce:latest
+    image: gitlab/gitlab-ce:19.4.1-ce.0
     container_name: gitlab
     hostname: gitlab.local
     cpus: 3.0

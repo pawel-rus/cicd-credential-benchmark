@@ -19,7 +19,12 @@ gitlab-runner/config/config.toml
 results_archive_local/
 results_archive_*/
 results_backup_*/
+gcp-results*/
 campaign_state.json
+scratch/
+OPIS_BADANIA_MAGISTERKA.txt
+prezentacja_plan_badawczy.html
+*.log
 terraform/.terraform/
 terraform/*.tfstate
 terraform/*.tfstate.*
