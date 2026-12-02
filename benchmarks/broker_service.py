@@ -34,7 +34,7 @@ class PipelineCredentialBroker:
     def __init__(self, pipeline_id: str, expected_jobs: int,
                  sts_endpoint: str, role_arn: str,
                  strategy: str = "BROKER_ECA_TS",
-                 max_concurrent_sts: int = 5,
+                 max_concurrent_sts: int = 10,
                  timeout: float = 60.0, idle_timeout: float = 15.0,
                  socket_path: str = None,
                  jwks_url: str = None,
@@ -79,6 +79,7 @@ class PipelineCredentialBroker:
         self.ready_mono_ns = {}          # job_id -> time.monotonic_ns()
         self.issue_mono_ns = {}          # job_id -> time.monotonic_ns()
         self.issue_utc = {}              # job_id -> ISO string
+        self.sts_exchange_latencies = [] # list of all STS exchange latencies (including renewals)
         self.active_sts_count = 0
         self.peak_concurrent_sts = 0
         self.delivered_jobs = set()       # set of job_ids that called RETRIEVE
@@ -196,6 +197,7 @@ class PipelineCredentialBroker:
         now_mono = time.monotonic_ns()
         now_utc = datetime.now(timezone.utc).isoformat()
         self.early_acq_times[job_id] = acq_ms
+        self.sts_exchange_latencies.append(acq_ms)
         self.queue_wait_times[job_id] = q_wait_ms
         self.issue_mono_ns[job_id] = now_mono
         self.ready_mono_ns[job_id] = now_mono
@@ -557,7 +559,7 @@ class PipelineCredentialBroker:
                 pass
 
         # Calculate and persist broker-side batch telemetry (Infrastructure & STS Perspective)
-        acq_times = list(self.early_acq_times.values())
+        acq_times = list(self.sts_exchange_latencies)
         avg_sts = round(sum(acq_times) / len(acq_times), 3) if acq_times else 0.0
         max_sts = round(max(acq_times), 3) if acq_times else 0.0
         min_sts = round(min(acq_times), 3) if acq_times else 0.0
@@ -613,11 +615,11 @@ def main():
     if args.max_concurrent_sts is not None:
         max_sts = args.max_concurrent_sts
     else:
-        # Default policy: TS enabled (5) for _TS or default broker; disabled (0) for non-TS variants
+        # Default policy: TS enabled (10) for _TS or default broker; disabled (0) for non-TS variants
         if strat in ["BROKER_ECA", "BROKER_ON_DEMAND"]:
             max_sts = 0
         else:
-            max_sts = 5
+            max_sts = 10
 
     broker = PipelineCredentialBroker(
         pipeline_id=args.pipeline_id,

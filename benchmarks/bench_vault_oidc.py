@@ -42,7 +42,8 @@ def extract_dynamic_credentials(payload: dict) -> tuple[str, str, str, bool]:
         sk = inner.get("secret_key") or inner.get("secret_access_key") or inner.get("SecretAccessKey") or ""
         st = inner.get("security_token") or inner.get("session_token") or inner.get("SessionToken") or ""
 
-        if not ak or not sk:
+        if not ak or not sk or not st:
+            print("[bench_vault_oidc] ERROR: Dynamic STS response missing AccessKey, SecretKey, or SessionToken (refusing static fallback)!", file=sys.stderr)
             return ak, sk, st, True
         return ak, sk, st, False
     except Exception as e:

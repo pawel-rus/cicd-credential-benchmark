@@ -11,5 +11,6 @@
     }
   },
   "ui": true,
-  "disable_mlock": true
+  "disable_mlock": true,
+  "plugin_directory": "/vault/plugins"
 }

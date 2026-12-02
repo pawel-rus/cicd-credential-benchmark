@@ -1,15 +1,23 @@
-﻿services:
+# =====================================================================
+# CI/CD Credential Benchmark Stack (Tuned for GCP n2-highmem-8: 8 vCPU / 64 GB RAM)
+# Also runs cleanly on local WSL2 hosts (>= 16 GB RAM).
+# =====================================================================
+services:
   gitlab:
     image: gitlab/gitlab-ce:latest
     container_name: gitlab
     hostname: gitlab.local
+    cpus: 3.0
+    mem_limit: 12g
+    mem_reservation: 6g
+    shm_size: "1g"
     environment:
       GITLAB_OMNIBUS_CONFIG: |
         external_url 'http://gitlab'
-        puma['worker_processes'] = 2
-        puma['min_threads'] = 1
-        puma['max_threads'] = 4
-        sidekiq['max_concurrency'] = 5
+        puma['worker_processes'] = 4
+        puma['min_threads'] = 4
+        puma['max_threads'] = 8
+        sidekiq['max_concurrency'] = 15
         prometheus_monitoring['enable'] = false
     ports:
       - "8081:80"
@@ -28,6 +36,10 @@
       dockerfile: Dockerfile
     image: gitlab-runner-python:latest
     container_name: gitlab-runner
+    cpus: 4.0
+    mem_limit: 16g
+    mem_reservation: 4g
+    shm_size: "2g"
     sysctls:
       - net.ipv4.tcp_tw_reuse=1
       - net.ipv4.ip_local_port_range=10240 65535
@@ -45,6 +57,9 @@
     image: cgr.dev/chainguard/minio:latest
     container_name: minio
     hostname: minio
+    cpus: 2.0
+    mem_limit: 8g
+    mem_reservation: 2g
     sysctls:
       - net.ipv4.tcp_tw_reuse=1
       - net.ipv4.ip_local_port_range=10240 65535
@@ -69,6 +84,9 @@
   vault:
     image: hashicorp/vault:latest
     container_name: vault
+    cpus: 2.0
+    mem_limit: 8g
+    mem_reservation: 2g
     environment:
       VAULT_ADDR: "http://127.0.0.1:8200"
     sysctls:
@@ -79,6 +97,7 @@
     volumes:
       - ./vault/config:/vault/config
       - ./vault/data:/vault/data
+      - ./vault/plugins:/vault/plugins:ro
     command: server
     cap_add:
       - IPC_LOCK
@@ -88,6 +107,8 @@
   cadvisor:
     image: gcr.io/cadvisor/cadvisor:latest
     container_name: cadvisor
+    cpus: 0.5
+    mem_limit: 2g
     command:
       - "-housekeeping_interval=1s"
       - "-max_housekeeping_interval=2s"
@@ -105,6 +126,8 @@
   prometheus:
     image: prom/prometheus:latest
     container_name: prometheus
+    cpus: 1.0
+    mem_limit: 4g
     ports:
       - "9095:9090"
     volumes:

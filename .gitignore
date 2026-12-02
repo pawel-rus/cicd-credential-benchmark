@@ -1,5 +1,6 @@
-﻿results/raw_macro/
+results/raw_macro/
 results/raw_micro/
+results/raw_broker/
 results/master
 results/plots/
 !results/.gitkeep
@@ -7,6 +8,7 @@ gitlab/
 gitlab-runner/config/.runner_system_id
 !gitlab-runner/Dockerfile
 vault/data/
+vault/plugins/
 prometheus/data/
 __pycache__/
 .env
@@ -15,3 +17,12 @@ docs/
 minio/
 gitlab-runner/config/config.toml
 results_archive_local/
+results_archive_*/
+results_backup_*/
+campaign_state.json
+terraform/.terraform/
+terraform/*.tfstate
+terraform/*.tfstate.*
+terraform/terraform.tfvars
+ansible/inventory.ini
+*.tar.gz
