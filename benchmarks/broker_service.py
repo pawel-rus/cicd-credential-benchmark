@@ -361,12 +361,20 @@ class PipelineCredentialBroker:
 
                 elif cmd == "ACQUIRE":
                     jwt_token = msg.get("jwt", "")
-                    if job_id not in self.pending_tasks and job_id not in self.credentials_cache:
-                        task = asyncio.create_task(self.fetch_credentials_worker(job_id, jwt_token))
-                        self.pending_tasks[job_id] = task
-                        print(f"[broker] Registered early ACQUIRE from job {job_id}")
+                    auth_job_id, is_auth, err_msg, t_auth_ms = self.verify_and_authorize_token(jwt_token, job_id)
+                    if not is_auth:
+                        print(f"[broker] [SECURITY ALERT] Unauthorized ACQUIRE blocked: {err_msg}", file=sys.stderr)
+                        writer.write(json.dumps({"status": "FORBIDDEN", "message": err_msg, "job_id": job_id}).encode("utf-8") + b"\n")
+                        await writer.drain()
+                        continue
 
-                    writer.write(json.dumps({"status": "ACCEPTED", "job_id": job_id}).encode("utf-8") + b"\n")
+                    effective_job_id = auth_job_id
+                    if effective_job_id not in self.pending_tasks and effective_job_id not in self.credentials_cache:
+                        task = asyncio.create_task(self.fetch_credentials_worker(effective_job_id, jwt_token))
+                        self.pending_tasks[effective_job_id] = task
+                        print(f"[broker] Registered authenticated early ACQUIRE from job {effective_job_id} (RS256 verified in {t_auth_ms:.3f} ms)")
+
+                    writer.write(json.dumps({"status": "ACCEPTED", "job_id": effective_job_id}).encode("utf-8") + b"\n")
                     await writer.drain()
 
                 elif cmd == "RETRIEVE":
@@ -398,28 +406,29 @@ class PipelineCredentialBroker:
                         await self.pending_tasks[effective_job_id]
 
                     creds = self.credentials_cache.get(effective_job_id, {})
-                    acq_ms = self.early_acq_times.get(job_id, 0.0)
-                    q_wait_ms = self.queue_wait_times.get(job_id, 0.0)
-                    ready_mono = self.ready_mono_ns.get(job_id, time.monotonic_ns())
-                    issue_mono = self.issue_mono_ns.get(job_id, time.monotonic_ns())
-                    issue_utc_str = self.issue_utc.get(job_id, datetime.now(timezone.utc).isoformat())
+                    acq_ms = self.early_acq_times.get(effective_job_id, 0.0)
+                    q_wait_ms = self.queue_wait_times.get(effective_job_id, 0.0)
+                    ready_mono = self.ready_mono_ns.get(effective_job_id, time.monotonic_ns())
+                    issue_mono = self.issue_mono_ns.get(effective_job_id, time.monotonic_ns())
+                    issue_utc_str = self.issue_utc.get(effective_job_id, datetime.now(timezone.utc).isoformat())
 
                     if "error" in creds or not creds:
-                        resp = {"status": "ERROR", "message": creds.get("error", "Unknown auth failure"), "job_id": job_id}
+                        resp = {"status": "ERROR", "message": creds.get("error", "Unknown auth failure"), "job_id": effective_job_id}
                     else:
                         resp = {
                             "status": "OK",
-                            "job_id": job_id,
+                            "job_id": effective_job_id,
                             "credentials": creds,
                             "early_acq_ms": round(acq_ms, 3),
                             "acquisition_ms": round(acq_ms, 3),
                             "queue_wait_ms": round(q_wait_ms, 3),
+                            "jwt_verify_ms": round(t_auth_ms, 4),
                             "ready_mono_ns": ready_mono,
                             "issue_mono_ns": issue_mono,
                             "issue_utc": issue_utc_str,
                             "ttl_seconds": 900,
                         }
-                        self.delivered_jobs.add(job_id)
+                        self.delivered_jobs.add(effective_job_id)
 
                     writer.write(json.dumps(resp).encode("utf-8") + b"\n")
                     await writer.drain()
@@ -473,8 +482,31 @@ class PipelineCredentialBroker:
                     self.shutdown_event.set()
                     break
 
+    def prewarm_jwks(self):
+        """
+        Pre-fetches GitLab's public JWKS keys into memory at broker startup
+        so the first RETRIEVE/ACQUIRE does not block the asyncio event loop on HTTP I/O.
+        Cryptographic RS256 verification still executes on every single job request.
+        """
+        if self.jwk_client is None or self.trusted_public_keys:
+            return
+        t0 = time.perf_counter_ns()
+        try:
+            signing_keys = self.jwk_client.get_signing_keys()
+            loaded = 0
+            for jwk_obj in signing_keys:
+                kid = getattr(jwk_obj, "key_id", None)
+                if kid and getattr(jwk_obj, "key", None) is not None:
+                    self.trusted_public_keys[kid] = jwk_obj.key
+                    loaded += 1
+            elapsed = (time.perf_counter_ns() - t0) / 1_000_000.0
+            print(f"[broker] Pre-warmed {loaded} public JWKS key(s) from {self.jwks_url} in {elapsed:.2f} ms")
+        except Exception as e:
+            print(f"[broker] Warning: JWKS startup pre-warm failed ({e}); will retry on demand.", file=sys.stderr)
+
     async def run(self):
         self.start_time = time.time()
+        self.prewarm_jwks()
         if self.max_concurrent_sts > 0:
             self.semaphore = asyncio.Semaphore(self.max_concurrent_sts)
             ts_info = f"Semaphore (<= {self.max_concurrent_sts} STS concurrent)"
@@ -544,9 +576,9 @@ class PipelineCredentialBroker:
 
         try:
             results_dir = os.environ.get("RESULTS_DIR", "/results")
-            macro_dir = os.path.join(results_dir, "raw_macro")
-            os.makedirs(macro_dir, exist_ok=True)
-            batch_csv = os.path.join(macro_dir, f"broker_batch_{self.pipeline_id}.csv")
+            broker_dir = os.path.join(results_dir, "raw_broker")
+            os.makedirs(broker_dir, exist_ok=True)
+            batch_csv = os.path.join(broker_dir, f"broker_batch_{self.pipeline_id}.csv")
             with open(batch_csv, "w", encoding="utf-8") as bf:
                 bf.write("pipeline_id,strategy,expected_jobs,sts_exchanges,peak_concurrent_sts,avg_sts_ms,min_sts_ms,max_sts_ms,total_broker_lifetime_s\n")
                 bf.write(f"{self.pipeline_id},{self.strategy},{self.expected_jobs},{len(acq_times)},{self.peak_concurrent_sts},{avg_sts},{min_sts},{max_sts},{total_lifetime}\n")
