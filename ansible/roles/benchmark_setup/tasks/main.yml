@@ -1,0 +1,196 @@
+---
+# =====================================================================
+# Role: benchmark_setup
+# Prepares the remote GCP VM: verifies Docker/Compose/Python, transfers
+# and extracts the project archive, builds the Python venv and custom
+# gitlab-runner image, starts docker compose, and verifies all services.
+# =====================================================================
+
+- name: 1. Wait for Terraform VM startup script to complete (Docker installation)
+  ansible.builtin.wait_for:
+    path: /var/tmp/gcp_bootstrap_done
+    state: present
+    timeout: 360
+
+- name: 2. Ensure required OS packages are installed
+  ansible.builtin.apt:
+    name:
+      - python3
+      - python3-venv
+      - python3-pip
+      - curl
+      - jq
+      - tmux
+      - htop
+      - chrony
+    state: present
+    update_cache: false
+
+- name: 3. Verify Docker Engine, Docker Compose v2, and Python 3 availability
+  ansible.builtin.shell: |
+    docker --version
+    docker compose version
+    python3 --version
+  register: versions_check
+  changed_when: false
+
+- name: Display installed toolchain versions on GCP VM
+  ansible.builtin.debug:
+    msg: "{{ versions_check.stdout_lines }}"
+
+- name: 4. Add {{ ansible_user }} to the docker group
+  ansible.builtin.user:
+    name: "{{ ansible_user }}"
+    groups: docker
+    append: true
+
+- name: 5. Transfer deployment archive to the GCP VM
+  ansible.builtin.copy:
+    src: "{{ local_archive_path }}"
+    dest: "{{ remote_archive_path }}"
+    mode: "0644"
+  when: not (skip_archive | default(false) | bool)
+
+- name: 6. Extract archive preserving numeric UIDs for GitLab/Vault/MinIO volumes
+  ansible.builtin.shell: |
+    tar --numeric-owner -xzpf "{{ remote_archive_path }}" -C "/home/{{ ansible_user }}"
+  args:
+    creates: "{{ remote_project_dir }}/docker-compose.yml"
+  when: not (skip_archive | default(false) | bool)
+
+- name: 6b. Ensure {{ ansible_user }} owns project root and code directories (leaving Docker volumes intact)
+  ansible.builtin.shell: |
+    chown "{{ ansible_user }}:{{ ansible_user }}" "{{ remote_project_dir }}"
+    chown -R "{{ ansible_user }}:{{ ansible_user }}" \
+      "{{ remote_project_dir }}/benchmarks" \
+      "{{ remote_project_dir }}/orchestrator" \
+      "{{ remote_project_dir }}/analysis" \
+      "{{ remote_project_dir }}/pipelines" \
+      "{{ remote_project_dir }}/docker-compose.yml" \
+      "{{ remote_project_dir }}/.env" || true
+  changed_when: false
+
+- name: 7. Remove temporary remote archive after extraction
+  ansible.builtin.file:
+    path: "{{ remote_archive_path }}"
+    state: absent
+
+- name: 8. Create clean results/ subdirectories with full write permissions (0777)
+  ansible.builtin.file:
+    path: "{{ remote_project_dir }}/results/{{ item }}"
+    state: directory
+    mode: "0777"
+  loop:
+    - raw_micro
+    - raw_macro
+    - raw_broker
+    - master
+    - plots
+
+- name: Apply recursive 0777 permissions to results/
+  ansible.builtin.file:
+    path: "{{ remote_project_dir }}/results"
+    state: directory
+    mode: "0777"
+    recurse: true
+
+- name: 9. Create Python virtual environment (venv) and install dependencies
+  become: true
+  become_user: "{{ ansible_user }}"
+  ansible.builtin.pip:
+    name: "{{ venv_packages }}"
+    virtualenv: "{{ remote_project_dir }}/venv"
+    virtualenv_command: python3 -m venv
+    state: present
+
+- name: 10. Verify Python package imports inside venv
+  become: true
+  become_user: "{{ ansible_user }}"
+  ansible.builtin.command: >
+    {{ remote_project_dir }}/venv/bin/python3 -c
+    "import requests, pandas, numpy, matplotlib, jwt, cryptography; print('VENV_DEPS_OK')"
+  register: venv_check
+  changed_when: false
+
+- name: 11. Build custom gitlab-runner image (with python3-jwt and python3-cryptography)
+  ansible.builtin.command: docker compose build gitlab-runner
+  args:
+    chdir: "{{ remote_project_dir }}"
+
+- name: 12. Start the full container stack (docker compose up -d)
+  ansible.builtin.command: docker compose up -d
+  args:
+    chdir: "{{ remote_project_dir }}"
+
+- name: 13. Check running container status (docker compose ps)
+  ansible.builtin.command: docker compose ps
+  args:
+    chdir: "{{ remote_project_dir }}"
+  register: compose_ps
+  changed_when: false
+
+- name: Display container status table
+  ansible.builtin.debug:
+    msg: "{{ compose_ps.stdout_lines }}"
+
+- name: 14. Verify PyJWT, cryptography, and /results write permissions inside gitlab-runner
+  ansible.builtin.shell: |
+    docker exec gitlab-runner python3 -c "import jwt, cryptography; print('RUNNER_PYJWT_OK')"
+    docker exec -u gitlab-runner gitlab-runner sh -c "touch /results/raw_micro/.ansible_write_test && rm -f /results/raw_micro/.ansible_write_test && echo 'RUNNER_WRITE_OK'"
+  register: runner_verify
+  changed_when: false
+
+- name: 15. Verify MinIO health endpoint (port 9000)
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:9000/minio/health/live"
+    status_code: 200
+  register: minio_health
+  retries: 15
+  delay: 2
+  until: minio_health.status == 200
+
+- name: 16. Verify Prometheus health endpoint (port 9095)
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:9095/-/healthy"
+    status_code: 200
+  register: prom_health
+  retries: 15
+  delay: 2
+  until: prom_health.status == 200
+
+- name: "17. Check HashiCorp Vault status (port 8200 - 200=Unsealed, 503=Sealed)"
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:8200/v1/sys/health"
+    status_code: [200, 429, 503]
+  register: vault_health
+  retries: 10
+  delay: 2
+  until: vault_health.status in [200, 429, 503]
+
+- name: 18. Wait for GitLab CE readiness (port 8081 - may take 2-4 minutes)
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:8081/users/sign_in"
+    status_code: [200, 302]
+  register: gitlab_health
+  retries: 60
+  delay: 5
+  until: gitlab_health.status in [200, 302]
+
+- name: 19. Print GCP environment readiness summary
+  ansible.builtin.debug:
+    msg:
+      - "======================================================================"
+      - "[OK] CI/CD Credential Benchmark environment is ready on GCP!"
+      - "  - Project Dir:   {{ remote_project_dir }}"
+      - "  - Python venv:   {{ venv_check.stdout }}"
+      - "  - Runner check:  {{ runner_verify.stdout_lines | join(', ') }}"
+      - "  - MinIO Health:  HTTP {{ minio_health.status }} (OK)"
+      - "  - Prometheus:    HTTP {{ prom_health.status }} (OK)"
+      - "  - GitLab CE:     HTTP {{ gitlab_health.status }} (OK)"
+      - "  - Vault Status:  HTTP {{ vault_health.status }} ({{ 'UNSEALED' if vault_health.status == 200 else 'SEALED - run: docker exec -it vault vault operator unseal' }})"
+      - "======================================================================"
+      - "NEXT MANUAL STEPS (after SSH login to the GCP VM):"
+      - "  1) If Vault is SEALED: docker exec -it vault vault operator unseal"
+      - "  2) Run quick sanity check (--runs 1 --setup-delay 3 --no-invalidate-cache --fail-fast)"
+      - "  3) Start full campaign in tmux: venv/bin/python3 orchestrator/run_cloud_campaign.py --setup-delay 3 --no-invalidate-cache"
+      - "======================================================================"

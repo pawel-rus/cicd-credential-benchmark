@@ -1,0 +1,77 @@
+---
+# =====================================================================
+# Ansible Playbook: Package, transfer, configure, and verify the
+# CI/CD Credential Benchmark stack on a GCP Compute Engine VM.
+#
+# Run from the repository root:
+#   ansible-playbook -i ansible/inventory.ini ansible/setup_gcp_env.yml -K
+#
+# Optional (if local containers are already stopped):
+#   ansible-playbook -i ansible/inventory.ini ansible/setup_gcp_env.yml -K -e stop_local_docker=false
+#
+# NOTE: This playbook prepares and verifies the environment only;
+#       it does NOT launch any benchmark campaigns.
+# =====================================================================
+
+- name: "Phase 1 (Localhost): Consistently archive project and data volumes"
+  hosts: localhost
+  connection: local
+  become: true
+  gather_facts: false
+  vars:
+    local_project_dir: "{{ playbook_dir | dirname }}"
+    local_archive_path: "/tmp/cicd_benchmark_deploy.tar.gz"
+    stop_local_docker: true
+
+  tasks:
+    - name: Stop local Docker containers for consistent snapshots
+      ansible.builtin.command: docker compose stop
+      args:
+        chdir: "{{ local_project_dir }}"
+      when: (stop_local_docker | bool) and not (skip_archive | default(false) | bool)
+      ignore_errors: true
+
+    - name: Package project with GitLab, MinIO, Vault, STS plugin, and Runner state (--numeric-owner)
+      ansible.builtin.shell: |
+        tar --numeric-owner --warning=no-file-changed \
+          --exclude='cicd-credential-benchmark/.git' \
+          --exclude='cicd-credential-benchmark/venv' \
+          --exclude='cicd-credential-benchmark/docs' \
+          --exclude='cicd-credential-benchmark/results/raw_micro/*' \
+          --exclude='cicd-credential-benchmark/results/raw_macro/*' \
+          --exclude='cicd-credential-benchmark/results/raw_broker/*' \
+          --exclude='cicd-credential-benchmark/results/master/*' \
+          --exclude='cicd-credential-benchmark/results/plots/*' \
+          --exclude='cicd-credential-benchmark/results_archive*' \
+          --exclude='cicd-credential-benchmark/results_backup*' \
+          --exclude='cicd-credential-benchmark/gcp-results*' \
+          --exclude='cicd-credential-benchmark/terraform' \
+          --exclude='cicd-credential-benchmark/ansible' \
+          --exclude='cicd-credential-benchmark/scratch' \
+          --exclude='cicd-credential-benchmark/*.tar.gz' \
+          --exclude='__pycache__' \
+          -czpf "{{ local_archive_path }}" \
+          -C "{{ local_project_dir | dirname }}" \
+          "{{ local_project_dir | basename }}" &&
+        chmod 644 "{{ local_archive_path }}"
+      register: tar_result
+      changed_when: true
+      when: not (skip_archive | default(false) | bool)
+
+    - name: Check deployment archive size
+      ansible.builtin.command: "ls -lh {{ local_archive_path }}"
+      register: archive_size
+      changed_when: false
+      when: not (skip_archive | default(false) | bool)
+
+    - name: Print deployment archive summary
+      ansible.builtin.debug:
+        msg: "Created deployment archive: {{ archive_size.stdout }}"
+      when: not (skip_archive | default(false) | bool)
+
+
+- name: "Phase 2 (GCP VM): Deploy stack, configure Python venv, start containers, and run health checks"
+  hosts: gcp_benchmark
+  become: true
+  roles:
+    - benchmark_setup

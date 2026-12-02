@@ -1,0 +1,12 @@
+---
+remote_project_dir: "/home/{{ ansible_user }}/cicd-credential-benchmark"
+local_archive_path: "/tmp/cicd_benchmark_deploy.tar.gz"
+remote_archive_path: "/tmp/cicd_benchmark_deploy.tar.gz"
+
+venv_packages:
+  - requests
+  - pandas
+  - numpy
+  - matplotlib
+  - PyJWT
+  - cryptography

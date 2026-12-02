@@ -1,0 +1,18 @@
+# Copy this file to terraform/terraform.tfvars and fill in your values.
+# (terraform.tfvars is listed in .gitignore and will never be committed to Git.)
+
+gcp_project_id = "your-gcp-project-id"
+gcp_region     = "europe-west4"
+gcp_zone       = "europe-west4-a"
+
+# Option A (Free Trial $300 without Upgrade - 8 vCPU limit): n2-highmem-8 (8 vCPU, 64 GB RAM)
+# Option B (after Upgrade - still consumes $300 credit):     c2-standard-16 (16 vCPU, 64 GB RAM)
+machine_type   = "n2-highmem-8"
+disk_size_gb   = 100
+
+# Check your public IP via: echo "$(curl -s ifconfig.me)/32"
+my_public_ip   = "YOUR_PUBLIC_IP/32"
+
+ssh_user             = "pawel"
+ssh_public_key_path  = "~/.ssh/id_ed25519.pub"
+ssh_private_key_path = "~/.ssh/id_ed25519"

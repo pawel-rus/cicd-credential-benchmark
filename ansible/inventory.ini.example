@@ -1,0 +1,5 @@
+# ansible/inventory.ini is generated automatically by Terraform (terraform apply).
+# You can also create it manually using this template:
+
+[gcp_benchmark]
+benchmark_vm ansible_host=YOUR_GCP_VM_IP ansible_user=pawel ansible_ssh_private_key_file=~/.ssh/id_ed25519
