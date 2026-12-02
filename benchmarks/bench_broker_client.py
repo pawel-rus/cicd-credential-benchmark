@@ -81,8 +81,8 @@ def run_benchmark(args):
     print(f"[bench_broker_client] Target Output: {csv_path}")
 
     # Step 1: Wait for broker socket rendezvous
-    if not wait_for_broker_socket(sock_path, max_wait=35.0):
-        print(f"[bench_broker_client] ERROR: Broker socket {sock_path} did not become ready within 35s!", file=sys.stderr)
+    if not wait_for_broker_socket(sock_path, max_wait=90.0):
+        print(f"[bench_broker_client] ERROR: Broker socket {sock_path} did not become ready within 90s!", file=sys.stderr)
         sys.exit(1)
 
     jwt_token = os.environ.get(args.jwt_env, "")

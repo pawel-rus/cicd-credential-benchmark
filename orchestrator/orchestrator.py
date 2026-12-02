@@ -12,6 +12,7 @@ and captures high-precision multi-container telemetry from Prometheus.
 
 import os
 import sys
+import glob
 import time
 import csv
 import json
@@ -86,9 +87,28 @@ class GitLabController:
                 print(f"    [!] Warning: Pipeline dispatch attempt {attempt} failed ({e}). Retrying in 5s...", file=sys.stderr)
                 time.sleep(5)
 
-    def wait_for_pipeline(self, pipeline_id: int, poll_interval: float = 3.0, max_wait_sec: float = 300.0) -> tuple[str, int]:
+    def _count_failed_jobs_for_pipeline(self, pipe_id: int) -> int:
+        failed = 0
+        page = 1
+        while True:
+            url = f"{self.base_url}/api/v4/projects/{self.project_id}/pipelines/{pipe_id}/jobs"
+            res = requests.get(url, headers=self.headers, params={"per_page": 100, "page": page}, timeout=60)
+            if res.status_code != 200:
+                break
+            jobs = res.json()
+            if not jobs:
+                break
+            for job in jobs:
+                if job.get("status") == "failed":
+                    failed += 1
+            if len(jobs) < 100:
+                break
+            page += 1
+        return failed
+
+    def wait_for_pipeline(self, pipeline_id: int, poll_interval: float = 3.0, max_wait_sec: float = 420.0) -> tuple[str, int]:
         url = f"{self.base_url}/api/v4/projects/{self.project_id}/pipelines/{pipeline_id}"
-        jobs_url = f"{self.base_url}/api/v4/projects/{self.project_id}/pipelines/{pipeline_id}/jobs"
+        bridges_url = f"{self.base_url}/api/v4/projects/{self.project_id}/pipelines/{pipeline_id}/bridges"
         t_wait_start = time.time()
 
         while True:
@@ -99,11 +119,13 @@ class GitLabController:
             if status in ["success", "failed", "canceled", "skipped"]:
                 failed_count = 0
                 try:
-                    jobs_res = requests.get(jobs_url, headers=self.headers, timeout=60)
-                    if jobs_res.status_code == 200:
-                        for job in jobs_res.json():
-                            if job.get("status") == "failed":
-                                failed_count += 1
+                    failed_count += self._count_failed_jobs_for_pipeline(pipeline_id)
+                    bridges_res = requests.get(bridges_url, headers=self.headers, timeout=60)
+                    if bridges_res.status_code == 200:
+                        for bridge in bridges_res.json():
+                            ds = bridge.get("downstream_pipeline")
+                            if isinstance(ds, dict) and ds.get("id"):
+                                failed_count += self._count_failed_jobs_for_pipeline(ds["id"])
                 except Exception:
                     pass
                 return status, failed_count
@@ -203,7 +225,7 @@ class PrometheusCollector:
 # CACHE INVALIDATION CONTROLLER (Cold-Start Accuracy)
 # =====================================================================
 def invalidate_jwks_cache(strategy: str, vault_url: str = VAULT_URL, vault_token: str = VAULT_TOKEN):
-    if strategy in ["FEDERATED_OIDC", "BROKER_ECA", "BROKER_ON_DEMAND", "BROKER"]:
+    if strategy in ["FEDERATED_OIDC", "BROKER_ECA_TS", "BROKER_ECA", "BROKER_ON_DEMAND_TS", "BROKER_ON_DEMAND", "BROKER"]:
         print("[Orchestrator] Invalidating MinIO JWKS cache via container restart...")
         try:
             subprocess.run(["docker", "restart", "minio"], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -248,11 +270,41 @@ def save_macro_metric(file_path: str, record: dict):
 # =====================================================================
 # EXPERIMENT RUNNER
 # =====================================================================
+def verify_micro_outputs(results_dir: str, scenario: str, strategy_slug: str, concurrency: int, test_run_id: str) -> tuple[int, int, int]:
+    """Verifies that micro-benchmark CSVs were written for this test_run_id and counts errors."""
+    if scenario == "thundering_herd":
+        search_dir = os.path.join(results_dir, "raw_micro", scenario, f"conc_{concurrency}", strategy_slug)
+    else:
+        search_dir = os.path.join(results_dir, "raw_micro", scenario, strategy_slug)
+
+    matched_files = 0
+    matched_rows = 0
+    error_rows = 0
+    if not os.path.isdir(search_dir):
+        return 0, 0, 0
+
+    for fp in glob.glob(os.path.join(search_dir, "*.csv")):
+        file_matched = False
+        try:
+            with open(fp, "r", encoding="utf-8") as f:
+                reader = csv.DictReader(f)
+                for row in reader:
+                    if row.get("test_run_id") == test_run_id:
+                        file_matched = True
+                        matched_rows += 1
+                        if str(row.get("error_flag", "")).lower() in ["true", "1"]:
+                            error_rows += 1
+        except Exception:
+            pass
+        if file_matched:
+            matched_files += 1
+    return matched_files, matched_rows, error_rows
+
 def run_experiment(gitlab: GitLabController, prom: PrometheusCollector,
                    strategy: str, scenario: str, concurrency: int,
                    iterations: int, results_dir: str, branch: str = "main",
                    invalidate_cache: bool = True, lifecycle_delay: float = 5.0,
-                   setup_delay: float = 0.0):
+                   setup_delay: float = 0.0, fail_fast: bool = False):
     timestamp_str = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
     strategy_slug_map = {
         "STATIC_BASELINE": "static",
@@ -345,6 +397,14 @@ def run_experiment(gitlab: GitLabController, prom: PrometheusCollector,
     save_macro_metric(macro_path, macro_record)
     print(f"    -> Macro telemetry saved: {macro_path}")
 
+    m_files, m_rows, m_errors = verify_micro_outputs(results_dir, scenario, strategy_slug, concurrency, test_run_id)
+    expected_rows = concurrency * iterations
+    print(f"    -> Micro telemetry check: {m_files} file(s), {m_rows}/{expected_rows} row(s), {m_errors} error(s)")
+    if status != "success" or failed_jobs > 0 or m_rows < expected_rows or m_errors > 0:
+        print(f"    [!] ALERT: Experiment anomaly detected (status={status}, failed_jobs={failed_jobs}, micro_rows={m_rows}/{expected_rows}, micro_errors={m_errors})!", file=sys.stderr)
+        if fail_fast:
+            sys.exit(2)
+
 # =====================================================================
 # CLI & BATCH DISPATCHER
 # =====================================================================
@@ -362,8 +422,11 @@ def main():
     parser.add_argument("--branch", default=os.environ.get("GITLAB_BRANCH", "main"), help="GitLab target branch")
     parser.add_argument("--runs", type=int, default=1, help="Number of repetitions per experiment for statistical significance")
     parser.add_argument("--cooldown", type=int, default=3, help="Cool-down duration in seconds between pipeline runs")
+    parser.add_argument("--no-invalidate-cache", action="store_true", help="Skip JWKS cache invalidation on run 1 (measure steady-state only)")
+    parser.add_argument("--fail-fast", action="store_true", help="Abort immediately if a pipeline fails, misses micro rows, or records errors")
 
     args = parser.parse_args()
+    do_cold_start = not args.no_invalidate_cache
 
     token = GITLAB_API_TOKEN or os.environ.get("GITLAB_API_TOKEN", "")
     if not token:
@@ -380,7 +443,7 @@ def main():
                 if args.runs > 1:
                     print(f"\n>>> [Batch Progress] Repeat {run_idx}/{args.runs} for {strat} (baseline) <<<")
                 # Only invalidate cache on the first run of the strategy (Cold Start), subsequent runs measure Steady State
-                run_experiment(gitlab, prom, strategy=strat, scenario="baseline", concurrency=1, iterations=1, results_dir=args.results_dir, branch=args.branch, invalidate_cache=(run_idx == 1), setup_delay=args.setup_delay)
+                run_experiment(gitlab, prom, strategy=strat, scenario="baseline", concurrency=1, iterations=1, results_dir=args.results_dir, branch=args.branch, invalidate_cache=(do_cold_start and run_idx == 1), setup_delay=args.setup_delay, fail_fast=args.fail_fast)
                 if args.cooldown > 0:
                     time.sleep(args.cooldown)
 
@@ -390,7 +453,7 @@ def main():
             for run_idx in range(1, args.runs + 1):
                 if args.runs > 1:
                     print(f"\n>>> [Batch Progress] Repeat {run_idx}/{args.runs} for {strat} ({scen_name}) <<<")
-                run_experiment(gitlab, prom, strategy=strat, scenario=scen_name, concurrency=1, iterations=2, results_dir=args.results_dir, branch=args.branch, invalidate_cache=(run_idx == 1), lifecycle_delay=args.lifecycle_delay, setup_delay=args.setup_delay)
+                run_experiment(gitlab, prom, strategy=strat, scenario=scen_name, concurrency=1, iterations=2, results_dir=args.results_dir, branch=args.branch, invalidate_cache=(do_cold_start and run_idx == 1), lifecycle_delay=args.lifecycle_delay, setup_delay=args.setup_delay, fail_fast=args.fail_fast)
                 if args.cooldown > 0:
                     time.sleep(args.cooldown)
 
@@ -400,7 +463,7 @@ def main():
                 for run_idx in range(1, args.runs + 1):
                     if args.runs > 1:
                         print(f"\n>>> [Batch Progress] Repeat {run_idx}/{args.runs} for {strat} (thundering_herd, c={conc}) <<<")
-                    run_experiment(gitlab, prom, strategy=strat, scenario="thundering_herd", concurrency=conc, iterations=1, results_dir=args.results_dir, branch=args.branch, invalidate_cache=(run_idx == 1), setup_delay=args.setup_delay)
+                    run_experiment(gitlab, prom, strategy=strat, scenario="thundering_herd", concurrency=conc, iterations=1, results_dir=args.results_dir, branch=args.branch, invalidate_cache=(do_cold_start and run_idx == 1), setup_delay=args.setup_delay, fail_fast=args.fail_fast)
                     if args.cooldown > 0:
                         time.sleep(args.cooldown)
 

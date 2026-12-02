@@ -68,6 +68,11 @@ def run_benchmark(args):
     print(f"[bench_vault_kv] Run ID: {args.test_run_id} | Scenario: {args.scenario} | Concurrency: {args.concurrency} | Iterations: {args.iterations}")
     print(f"[bench_vault_kv] Target Output: {csv_path}")
 
+    # Simulated worker initialization / dependency restore / build time
+    if args.setup_delay > 0:
+        print(f"[bench_vault_kv] Simulating job setup/dependency phase ({args.setup_delay}s)...")
+        time.sleep(args.setup_delay)
+
     # Synchronize all concurrent workers in RAM before timed execution begins
     if args.scenario == "thundering_herd" and args.concurrency > 1:
         synchronize_thundering_herd_barrier(pipeline_id, args.concurrency)
@@ -109,6 +114,9 @@ def run_benchmark(args):
             # Lifecycle Phase 2: In-memory session token reuse (skip JWT login)
             client_token = cached_client_token
             auth_login_ms = 0.0
+            login_bytes_sent = 0
+            login_bytes_received = 0
+            login_status_code = 200
             login_error = False
             print("[bench_vault_kv] Phase 2: Reusing existing Vault client session token (skipping JWT login).")
         else:
@@ -119,6 +127,9 @@ def run_benchmark(args):
             auth_http_requests += 1
             t_login_end = time.perf_counter_ns()
             auth_login_ms = (t_login_end - t_login_start) / 1_000_000.0
+            login_bytes_sent = login_res.bytes_sent
+            login_bytes_received = login_res.bytes_received
+            login_status_code = login_res.status_code
 
             client_token = ""
             login_error = login_res.error_flag
@@ -179,8 +190,8 @@ def run_benchmark(args):
         ram_peak_kb = usage_end.ru_maxrss
 
         total_op_time_ms = auth_time_ms + target_res.latency_ms
-        total_bytes_sent = login_res.bytes_sent + secret_res.bytes_sent + target_res.bytes_sent
-        total_bytes_received = login_res.bytes_received + secret_res.bytes_received + target_res.bytes_received
+        total_bytes_sent = login_bytes_sent + secret_res.bytes_sent + target_res.bytes_sent
+        total_bytes_received = login_bytes_received + secret_res.bytes_received + target_res.bytes_received
         final_error = auth_error or target_res.error_flag
 
         target_http_requests = target_res.requests_count
@@ -206,12 +217,15 @@ def run_benchmark(args):
             auth_heap_kb=auth_heap_kb,
             bytes_sent=total_bytes_sent,
             bytes_received=total_bytes_received,
-            http_status=target_res.http_status if not auth_error else (secret_res.status_code or login_res.status_code),
+            http_status=target_res.http_status if not auth_error else (secret_res.status_code or login_status_code),
             auth_http_requests=auth_http_requests,
             target_http_requests=target_http_requests,
             total_http_requests=total_http_requests,
             is_cold_start=(os.environ.get("IS_COLD_START", "false").lower() in ["true", "1"]) and (iteration == 1),
             error_flag=final_error,
+            t_acquisition_ms=round(auth_time_ms, 4),
+            t_wait_ms=round(auth_time_ms, 4),
+            setup_delay_s=round(args.setup_delay, 4),
         )
 
         save_micro_metric(csv_path, record)
@@ -226,6 +240,7 @@ if __name__ == "__main__":
     parser.add_argument("--concurrency", type=int, default=1)
     parser.add_argument("--iterations", type=int, default=1)
     parser.add_argument("--lifecycle-delay", type=float, default=5.0, help="Delay in seconds between phases in lifecycle scenario")
+    parser.add_argument("--setup-delay", type=float, default=0.0, help="Simulated worker setup/dependency delay in seconds")
     parser.add_argument("--vault-url", default=os.environ.get("VAULT_ADDR", "http://vault:8200"))
     parser.add_argument("--jwt-env", default="VAULT_OIDC_TOKEN")
     parser.add_argument("--vault-jwt-role", default="gitlab-ci")

@@ -124,8 +124,14 @@ def print_micro_summary(master_micro_file: str):
                 s["auth_sum"] += auth_val
                 s["target_sum"] += float(r.get("target_call_time_ms", 0.0) or 0.0)
                 s["total_sum"] += float(r.get("total_op_time_ms", 0.0) or 0.0)
-                s["t_wait_sum"] += float(r.get("t_wait_ms", 0.0) or auth_val)
-                s["t_acq_sum"] += float(r.get("t_acquisition_ms", 0.0) or r.get("secret_gen_ms", 0.0) or 0.0)
+                t_wait_raw = float(r.get("t_wait_ms", 0.0) or 0.0)
+                s["t_wait_sum"] += t_wait_raw if t_wait_raw > 0.0 else auth_val
+                t_acq_raw = float(r.get("t_acquisition_ms", 0.0) or 0.0)
+                if t_acq_raw <= 0.0:
+                    t_acq_raw = float(r.get("secret_gen_ms", 0.0) or 0.0)
+                if t_acq_raw <= 0.0 and "STATIC" not in r.get("strategy", "").upper():
+                    t_acq_raw = auth_val
+                s["t_acq_sum"] += t_acq_raw
                 s["t_deliv_sum"] += float(r.get("t_delivery_ms", 0.0) or 0.0)
                 s["cred_age_sum"] += float(r.get("credential_age_ms", 0.0) or 0.0)
                 if r.get("error_flag", "").lower() in ["true", "1"]:

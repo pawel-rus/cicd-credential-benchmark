@@ -39,6 +39,11 @@ def run_benchmark(args):
     print(f"[bench_static] Run ID: {args.test_run_id} | Scenario: {args.scenario} | Concurrency: {args.concurrency} | Iterations: {args.iterations}")
     print(f"[bench_static] Target Output: {csv_path}")
 
+    # Simulated worker initialization / dependency restore / build time
+    if args.setup_delay > 0:
+        print(f"[bench_static] Simulating job setup/dependency phase ({args.setup_delay}s)...")
+        time.sleep(args.setup_delay)
+
     # Synchronize all concurrent workers in RAM before timed execution begins
     if args.scenario == "thundering_herd" and args.concurrency > 1:
         synchronize_thundering_herd_barrier(pipeline_id, args.concurrency)
@@ -128,6 +133,8 @@ def run_benchmark(args):
             total_http_requests=total_http_requests,
             is_cold_start=(os.environ.get("IS_COLD_START", "false").lower() in ["true", "1"]) and (iteration == 1),
             error_flag=final_error,
+            t_wait_ms=round(auth_time_ms, 4),
+            setup_delay_s=round(args.setup_delay, 4),
         )
 
         save_micro_metric(csv_path, record)
@@ -141,6 +148,7 @@ if __name__ == "__main__":
     parser.add_argument("--concurrency", type=int, default=1, help="Level of job concurrency")
     parser.add_argument("--iterations", type=int, default=1, help="Number of repetitions inside this worker")
     parser.add_argument("--lifecycle-delay", type=float, default=5.0, help="Delay in seconds between phases in lifecycle scenario")
+    parser.add_argument("--setup-delay", type=float, default=0.0, help="Simulated worker setup/dependency delay in seconds")
     parser.add_argument("--minio-endpoint", default=os.environ.get("MINIO_ENDPOINT", "http://minio:9000"))
     parser.add_argument("--access-key-env", default="MINIO_ACCESS_KEY")
     parser.add_argument("--secret-key-env", default="MINIO_SECRET_KEY")

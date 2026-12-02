@@ -72,6 +72,11 @@ def run_benchmark(args):
     print(f"[bench_oidc] Run ID: {args.test_run_id} | Scenario: {args.scenario} | Concurrency: {args.concurrency} | Iterations: {args.iterations}")
     print(f"[bench_oidc] Target Output: {csv_path}")
 
+    # Simulated worker initialization / dependency restore / build time
+    if args.setup_delay > 0:
+        print(f"[bench_oidc] Simulating job setup/dependency phase ({args.setup_delay}s)...")
+        time.sleep(args.setup_delay)
+
     # Synchronize all concurrent workers in RAM before timed execution begins
     if args.scenario == "thundering_herd" and args.concurrency > 1:
         synchronize_thundering_herd_barrier(pipeline_id, args.concurrency)
@@ -198,7 +203,7 @@ def run_benchmark(args):
             t_delivery_ms=0.0,
             t_wait_ms=round(auth_time_ms, 4),
             credential_age_ms=round(credential_age_at_first_use_ms, 4),
-            setup_delay_s=0.0,
+            setup_delay_s=round(args.setup_delay, 4),
             credential_buffer_residence_ms=0.0,
             credential_age_at_first_use_ms=round(credential_age_at_first_use_ms, 4),
             credential_ttl_ms=round(credential_ttl_ms, 4),
@@ -218,6 +223,7 @@ if __name__ == "__main__":
     parser.add_argument("--concurrency", type=int, default=1)
     parser.add_argument("--iterations", type=int, default=1)
     parser.add_argument("--lifecycle-delay", type=float, default=5.0, help="Delay in seconds between phases in lifecycle scenario")
+    parser.add_argument("--setup-delay", type=float, default=0.0, help="Simulated worker setup/dependency delay in seconds")
     parser.add_argument("--minio-endpoint", default=os.environ.get("MINIO_ENDPOINT", "http://minio:9000"))
     parser.add_argument("--sts-endpoint", default=os.environ.get("STS_ENDPOINT", "http://minio:9000"))
     parser.add_argument("--jwt-env", default="GITLAB_OIDC_TOKEN")
