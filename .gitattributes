@@ -1,6 +1,12 @@
 * text=auto eol=lf
 *.py text eol=lf
-*.yml text eol=lf
-*.yaml text eol=lf
+*.yml text eol=lf linguist-detectable=true
+*.yaml text eol=lf linguist-detectable=true
 *.sh text eol=lf
 *.md text eol=lf
+*.go text eol=lf
+*.tf text eol=lf
+
+# Exclude lockfiles from GitHub language statistics and collapsed diffs
+vault/plugin-src/go.sum linguist-generated=true
+terraform/.terraform.lock.hcl linguist-generated=true
